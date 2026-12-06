@@ -8,6 +8,12 @@
 
 ## 会话
 
+### 2026-12-06 浏览器会话清理
+
+- 给 Pi 的 `browser` 工具增加按任务关闭和显式保留，见 [使用说明](../README.md#浏览器会话与自动关闭)。
+- 在 macOS 的临时目录运行 `node --test <仓库>/tests/*.test.js`，修改前 15 项通过、2 项失败，修改后 20 项通过、同样 2 项失败。失败项分别在模拟 Windows 时用本机路径查找 npm shim、用本机分隔符断言默认 Profile 路径。本次未更改这两个用例。
+- `pi -ne -e ./extensions/index.ts --help` 和 `git diff --check` 通过。用 Pi 1.8.0 的扩展加载器、agent-browser 0.40.0 和临时 Profile 打开 `about:blank`，调用已注册的 `agent_settled` 处理器后，通过 `session list` 确认命名会话消失。另验证 `keep` 后会话仍在，显式 `close` 后消失。
+
 ### 2026-10-28（扫码登录截图区域约束）
 
 - 完成：在项目协作规范和 browser 工具描述中增加扫码截图约束：仅返回二维码及少量留白；无法裁剪时明确报告，不展示整页。记录当前 `browser qr` 尚为未裁剪截图别名。

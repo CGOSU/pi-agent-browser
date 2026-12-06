@@ -10,9 +10,8 @@
 - `extensions/index.ts` 注册 `browser` 工具，并直接安全调用 PATH 中的 `agent-browser` 可执行文件。
 - Windows 下会解析 npm 生成的 `agent-browser.cmd`，直接启动其目标可执行文件，不让用户命令参数经过 `cmd.exe`。
 - 默认不自动安装 npm 包、不下载浏览器、不启动 PinchTab 或 Obscura。
-- `agent-browser` 本身负责 Chrome for Testing 的安装、无头启动、网络代理和浏览器会话生命周期。
+- `agent-browser` 负责 Chrome for Testing 的安装、启动和网络代理。扩展管理自建会话的关闭与保留，见 [浏览器会话与自动关闭](../README.md#浏览器会话与自动关闭)。
 - 截图会读取 agent-browser 生成的图片并作为 Pi inline image 返回，同时在文本结果中附带 PNG 保存路径；`browser qr` 当前仍是截图别名，尚未自动定位或裁剪二维码。不支持 Kitty/iTerm2 图像协议的终端只显示截图保存路径；过大的文本输出会保存到临时文件并截断展示。扫码截图约束及待办见 `docs/decisions.md`。
-- `browser persist on <name>|off|status` 管理用户级命名 Chrome Profile；默认关闭，配置只保存名称，Profile 数据保存在本地用户数据目录。
 - 默认使用命名 Profile `default` 持久化登录状态；`browser persist on <name>|off|status` 可切换、停用或查看状态。Profile 在浏览器会话内锁定，切换或停用在 close 后的下一次启动生效；原生 `AGENT_BROWSER_PROFILE` 优先，状态输出不包含 Profile 路径。
 - `agent-browser` 不在 PATH 时，browser 工具立即返回错误和手动安装指引 `npm install -g agent-browser && agent-browser install`；有 UI 的 Pi 会话还会显示错误通知。插件不会自动安装，每次 browser 命令都会重新检查。
 
@@ -21,9 +20,7 @@
 - `agent-browser doctor`：本机 headless launch 通过。
 - `agent-browser open https://www.baidu.com`：成功。
 - `agent-browser open https://github.com/openai/codex/pull/37261` 后执行 `snapshot -i`：成功。
-- `npm test`：6 项通过。
-- `node --test tests/agent-browser-cli.test.js tests/persistence.test.js`：12 项通过。
-- `pi -e ./extensions/index.ts --help`：扩展加载通过。
+- 扩展加载、真实浏览器清理验证及 macOS 下尚未通过的 Windows 路径测试见 [会话记录](session-log.md#2026-12-06-浏览器会话清理)。
 
 ## 未完成事项
 

@@ -54,11 +54,22 @@ browser close
 | `persist on <name>` | 启用指定命名 Profile 的持久化登录状态 |
 | `persist off` | 停用命名 Profile；不删除已有数据 |
 | `persist status` | 查看当前持久化来源，不显示 Profile 路径 |
-| `close` | 关闭浏览器 |
+| `keep` | 保留当前会话，显示实际 CLI 会话名 |
+| `close` | 关闭当前任务的浏览器会话 |
 
 页面发生变化后，重新执行 `snapshot -i` 获取最新引用。
 
 扫码登录时执行 `browser qr`；二维码会以内嵌图片返回，无需到截图文件夹查找。二维码在长页面中时可使用 `browser qr --full`。
+
+### 浏览器会话与自动关闭
+
+连续的工具调用使用同一个浏览器。整组操作结束后执行 `browser close`。Pi 完成本轮工作（包括重试、排队的后续操作）或中止时，扩展会补关自己创建的会话。退出 Pi 时会再次尝试清理。旧版 Pi 若不支持 `agent_settled`，仍可主动关闭或在退出时清理。
+
+需要等用户操作或跨轮保留页面时，先执行 `browser keep`。该会话在 Pi 退出时也会保留，仍受 CLI 空闲超时限制。用完后执行 `browser close`。如果已退出 Pi，在终端运行 `agent-browser --session <keep 返回的实际名称> close`。使用命名空间时也要传入相同的 `--namespace`。
+
+多个任务可以分别使用 `browser --session preview open <url>`、`browser --session preview snapshot -i` 和 `browser --session preview close`。`preview` 仅在当前扩展实例中有效，底层使用独立的随机会话名。并行打开多个浏览器时，请分别使用不同的 Profile，或先停用持久化。
+
+未指定别名且设置了 `AGENT_BROWSER_SESSION` 时，扩展会使用该外部会话，关闭操作由调用者在终端执行。扩展禁止 `close --all`，也不会清理直接从终端启动的其他会话。
 
 ### 持久化登录与安全隔离
 

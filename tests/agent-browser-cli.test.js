@@ -93,6 +93,12 @@ async function runBrowserTool(pi, command) {
   return pi.tool.execute("test-call", { command }, undefined, undefined, undefined);
 }
 
+function ownedSessionArgs(call, profilePath) {
+  const name = call.args[call.args.indexOf("--session") + 1];
+  assert.match(name, /^pi-.+/);
+  return [...(profilePath ? ["--profile", profilePath] : []), "--session", name];
+}
+
 async function withBrowserEnvironment(root, callback, extra = {}) {
   const keys = [
     "PATH",
@@ -101,6 +107,8 @@ async function withBrowserEnvironment(root, callback, extra = {}) {
     "XDG_CONFIG_HOME",
     "XDG_DATA_HOME",
     "AGENT_BROWSER_PROFILE",
+    "AGENT_BROWSER_SESSION",
+    "AGENT_BROWSER_NAMESPACE",
   ];
   const previous = Object.fromEntries(keys.map((key) => [key, process.env[key]]));
   const executableName = process.platform === "win32" ? "agent-browser.exe" : "agent-browser";
@@ -118,7 +126,7 @@ async function withBrowserEnvironment(root, callback, extra = {}) {
     process.env.XDG_DATA_HOME = join(root, "data");
     delete process.env.LOCALAPPDATA;
   }
-  for (const key of ["AGENT_BROWSER_PROFILE"]) {
+  for (const key of ["AGENT_BROWSER_PROFILE", "AGENT_BROWSER_SESSION", "AGENT_BROWSER_NAMESPACE"]) {
     if (extra[key] === undefined) delete process.env[key];
     else process.env[key] = extra[key];
   }
@@ -246,7 +254,7 @@ test("uses the default profile when persistence has not been configured", async 
       const profilePath = join(getPersistencePaths().profileRoot, "default");
 
       await runBrowserTool(pi, "open https://example.com");
-      assert.deepEqual(pi.calls[0].args, ["--profile", profilePath, "open", "https://example.com"]);
+      assert.deepEqual(pi.calls[0].args, [...ownedSessionArgs(pi.calls[0], profilePath), "open", "https://example.com"]);
     });
   } finally {
     rmSync(root, { recursive: true, force: true });
@@ -270,19 +278,21 @@ test("routes browser commands and shutdown through one named profile", async (t)
 
       const enabled = await runBrowserTool(pi, "persist on work");
       assert.equal(enabled.isError, undefined);
+      await pi.events.get("session_shutdown")({}, {});
       assert.equal(pi.calls.length, 0);
 
       await runBrowserTool(pi, "open https://example.com");
       await runBrowserTool(pi, "qr --full");
-      assert.deepEqual(pi.calls[0].args, ["--profile", profilePath, "open", "https://example.com"]);
-      assert.deepEqual(pi.calls[1].args, ["--profile", profilePath, "screenshot", "--full"]);
+      const session = ownedSessionArgs(pi.calls[0], profilePath);
+      assert.deepEqual(pi.calls[0].args, [...session, "open", "https://example.com"]);
+      assert.deepEqual(pi.calls[1].args, [...session, "screenshot", "--full"]);
 
       const override = await runBrowserTool(pi, "--profile other open https://example.com");
       assert.equal(override.isError, true);
       assert.equal(pi.calls.length, 2);
 
       await pi.events.get("session_shutdown")({}, {});
-      assert.deepEqual(pi.calls[2].args, ["--profile", profilePath, "close"]);
+      assert.deepEqual(pi.calls[2].args, [...session, "close"]);
     });
   } finally {
     rmSync(root, { recursive: true, force: true });
@@ -313,11 +323,11 @@ test("applies profile changes after close and leaves native profile overrides un
 
       await runBrowserTool(pi, "close");
       await runBrowserTool(pi, "open https://example.com");
-      assert.deepEqual(pi.calls[3].args, ["--profile", socialPath, "open", "https://example.com"]);
+      assert.deepEqual(pi.calls[3].args, [...ownedSessionArgs(pi.calls[3], socialPath), "open", "https://example.com"]);
       await runBrowserTool(pi, "close");
       await runBrowserTool(pi, "persist off");
       await runBrowserTool(pi, "open https://example.com");
-      assert.deepEqual(pi.calls[5].args, ["open", "https://example.com"]);
+      assert.deepEqual(pi.calls[5].args, [...ownedSessionArgs(pi.calls[5]), "open", "https://example.com"]);
 
       const nativePath = join(root, "native-profile");
       await withBrowserEnvironment(root, async () => {
@@ -326,11 +336,127 @@ test("applies profile changes after close and leaves native profile overrides un
         const status = await runBrowserTool(nativePi, "persist status");
         assert.equal(status.content[0].text.includes(nativePath), false);
         await runBrowserTool(nativePi, "open https://example.com");
-        assert.deepEqual(nativePi.calls[0].args, ["--profile", nativePath, "open", "https://example.com"]);
+        assert.deepEqual(nativePi.calls[0].args, [...ownedSessionArgs(nativePi.calls[0], nativePath), "open", "https://example.com"]);
       }, { AGENT_BROWSER_PROFILE: nativePath });
 
     });
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
+});
+
+async function withBrowserSessions(t, callback, extra) {
+  const extension = await loadBrowserExtension();
+  if (!extension) return t.skip("Node runtime cannot load TypeScript extensions directly");
+  const root = mkdtempSync(join(tmpdir(), "pi-agent-browser-sessions-"));
+  try {
+    await withBrowserEnvironment(root, async () => {
+      const pi = createFakePi();
+      extension(pi);
+      await callback(pi, extension);
+    }, extra);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+}
+
+test("isolates named sessions across Pi instances and closes each with its original profile", async (t) => {
+  await withBrowserSessions(t, async (pi, extension) => {
+    const { profileRoot } = getPersistencePaths();
+    await runBrowserTool(pi, "--session preview open about:blank");
+    await runBrowserTool(pi, "persist on work");
+    await runBrowserTool(pi, "open about:blank");
+    await runBrowserTool(pi, "--session=preview snapshot -i");
+    const preview = ownedSessionArgs(pi.calls[0], join(profileRoot, "default"));
+    const work = ownedSessionArgs(pi.calls[1], join(profileRoot, "work"));
+    assert.notEqual(preview.at(-1), work.at(-1));
+    assert.deepEqual(pi.calls[0].args, [...preview, "open", "about:blank"]);
+    assert.deepEqual(pi.calls[1].args, [...work, "open", "about:blank"]);
+    assert.deepEqual(pi.calls[2].args, [...preview, "snapshot", "-i"]);
+
+    const other = createFakePi();
+    extension(other);
+    await runBrowserTool(other, "persist off");
+    await runBrowserTool(other, "--session preview open about:blank");
+    assert.notEqual(ownedSessionArgs(other.calls[0]).at(-1), preview.at(-1));
+
+    await pi.events.get("agent_settled")({}, {});
+    assert.deepEqual(new Set(pi.calls.slice(3).map(call => call.args)), new Set([
+      [...preview, "close"], [...work, "close"],
+    ]));
+    await pi.events.get("session_shutdown")({}, {});
+    assert.equal(pi.calls.length, 5);
+    assert.equal(other.calls.length, 1);
+  });
+});
+
+test("leaves borrowed and kept sessions open and rejects close --all", async (t) => {
+  await withBrowserSessions(t, async (pi) => {
+    await runBrowserTool(pi, "persist off");
+    await runBrowserTool(pi, "snapshot -i");
+    assert.deepEqual(pi.calls[0].args, ["--session", "external", "snapshot", "-i"]);
+    await runBrowserTool(pi, "--session preview open about:blank");
+    const preview = ownedSessionArgs(pi.calls[1]);
+    const keep = await runBrowserTool(pi, "--session preview keep");
+    assert.equal(keep.isError, undefined);
+    assert.ok(keep.content[0].text.includes(preview.at(-1)));
+    assert.equal((await runBrowserTool(pi, "--session preview close --all")).isError, true);
+    assert.equal((await runBrowserTool(pi, "--json quit --all")).isError, true);
+    assert.equal((await runBrowserTool(pi, 'batch "snapshot" "exit --all"')).isError, true);
+    assert.equal((await runBrowserTool(pi, "close")).isError, true);
+
+    await pi.events.get("agent_settled")({}, {});
+    await pi.events.get("session_shutdown")({}, {});
+    assert.equal(pi.calls.length, 2);
+  }, { AGENT_BROWSER_SESSION: "external" });
+});
+
+test("explicit close releases a kept session without retaining later browsers", async (t) => {
+  await withBrowserSessions(t, async (pi) => {
+    await runBrowserTool(pi, "persist off");
+    await runBrowserTool(pi, "open about:blank");
+    const kept = ownedSessionArgs(pi.calls[0]);
+    await runBrowserTool(pi, "keep");
+    await pi.events.get("agent_settled")({}, {});
+    assert.equal(pi.calls.length, 1);
+    await runBrowserTool(pi, "close");
+    assert.deepEqual(pi.calls[1].args, [...kept, "close"]);
+    await runBrowserTool(pi, "open about:blank");
+    const next = ownedSessionArgs(pi.calls[2]);
+    await pi.events.get("agent_settled")({}, {});
+    assert.deepEqual(pi.calls[3].args, [...next, "close"]);
+  });
+});
+
+test("keeps namespace routing through cleanup and rejects ambiguous session options", async (t) => {
+  await withBrowserSessions(t, async (pi) => {
+    await runBrowserTool(pi, "persist off");
+    assert.equal((await runBrowserTool(pi, "--session a open about:blank --session b")).isError, true);
+    assert.equal((await runBrowserTool(pi, "keep")).isError, true);
+    await runBrowserTool(pi, "session list");
+    await pi.events.get("agent_settled")({}, {});
+    assert.equal(pi.calls.length, 1);
+    await runBrowserTool(pi, "open about:blank --namespace staging --session preview");
+    const route = ["--namespace", "staging", ...ownedSessionArgs(pi.calls[1])];
+    await runBrowserTool(pi, "--namespace staging --session preview close --help");
+    await pi.events.get("session_shutdown")({}, {});
+    assert.deepEqual(pi.calls[3].args, [...route, "close"]);
+  });
+});
+
+test("cleans up an interrupted command and retries failed closes during shutdown", async (t) => {
+  await withBrowserSessions(t, async (pi) => {
+    await runBrowserTool(pi, "persist off");
+    pi.execResult = { code: 0, stdout: "", stderr: "", killed: true };
+    assert.equal((await runBrowserTool(pi, "open about:blank")).isError, true);
+    pi.execResult = { code: 1, stdout: "", stderr: "close failed" };
+    const close = [...ownedSessionArgs(pi.calls[0]), "close"];
+    assert.equal((await runBrowserTool(pi, "close")).isError, true);
+    const warnings = [];
+    await pi.events.get("agent_settled")({}, { hasUI: true, ui: { notify: (message) => warnings.push(message) } });
+    assert.ok(warnings[0].includes(close[1]));
+    pi.execResult = { code: 0, stdout: "ok", stderr: "" };
+    await pi.events.get("session_shutdown")({}, {});
+    assert.deepEqual(pi.calls.slice(1).map(call => call.args), [close, close, close]);
+  });
 });

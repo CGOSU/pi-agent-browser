@@ -1,7 +1,8 @@
+import { randomBytes } from "node:crypto";
 import { readFileSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, extname } from "node:path";
-import type { ExtensionAPI } from "@mariozechner/pi-coding-agent";
+import type { ExtensionAPI, ExtensionContext } from "@mariozechner/pi-coding-agent";
 import {
   truncateHead,
   DEFAULT_MAX_BYTES,
@@ -24,6 +25,12 @@ import {
 
 const TOOL_DESCRIPTION = `Browser automation via agent-browser CLI.
 Workflow: open URL → snapshot -i (get @refs like @e1) → interact → re-snapshot after page changes.
+Session policy:
+  Use the same session across related actions. Close it once the browser task finishes, fails or is cancelled.
+  Optional --session <alias> selects an independent session local to this Pi instance. Use that alias for every action including close.
+  Before yielding for user interaction or when asked to leave the browser open, run keep and report the CLI session name.
+  Leave externally managed AGENT_BROWSER_SESSION sessions open.
+  The extension cleans up unkept sessions when Pi settles or exits. Never close other tasks' sessions or use close --all.
 Viewing policy:
   Use snapshot -i and get text first.
   Use screenshot only when visual layout, styling, or images are needed.
@@ -45,8 +52,9 @@ Commands:
   wait <@ref|ms> - Wait for element or time
   screenshot [--full] - Take screenshot (image returned inline)
   qr [--full] - Raw screenshot alias; does not isolate QR codes and must not be used for QR login until cropping is supported
-  close - Close browser
-Any valid agent-browser command works.`;
+  keep - Exempt the current session from automatic cleanup until explicitly closed
+  close - Close this browser session
+Other agent-browser commands are passed through.`;
 
 function parseCommand(command: string): string[] {
   const args: string[] = [];
@@ -150,24 +158,54 @@ function hasProfileOption(parts: string[]): boolean {
   return parts.some((part) => part === "--profile" || part.startsWith("--profile="));
 }
 
+const closeCommands = new Set(["close", "quit", "exit"]);
+
+function hasCloseCommand(parts: string[]): boolean {
+  if (!parts.length) return false;
+  if (!parts[0].startsWith("-")) return closeCommands.has(parts[0].toLowerCase());
+  return parts.some((arg) => closeCommands.has(arg.toLowerCase()));
+}
+
+function takeOption(parts: string[], option: string): string | undefined {
+  let value: string | undefined;
+  for (let i = 0; i < parts.length; i++) {
+    const arg = parts[i];
+    if (arg !== option && !arg.startsWith(option + "=")) continue;
+    if (value !== undefined) throw new Error(`Pass ${option} only once.`);
+    value = arg === option ? parts[i + 1] : arg.slice(option.length + 1);
+    if (!value?.trim() || value.startsWith("-")) throw new Error(`${option} requires a name.`);
+    parts.splice(i, arg === option ? 2 : 1);
+    i--;
+  }
+  return value;
+}
+
+type BrowserSession = {
+  name: string;
+  namespace?: string;
+  profilePath?: string;
+  owned: boolean;
+  keep: boolean;
+};
+
+function sessionArgs(session: BrowserSession): string[] {
+  const namespace = session.namespace ? ["--namespace", session.namespace] : [];
+  return [...namespace, "--session", session.name];
+}
+
+function sessionResult(text: string, isError = false) {
+  return {
+    content: [{ type: "text" as const, text }],
+    details: isError ? { error: text } : {},
+    ...(isError ? { isError } : {}),
+  };
+}
+
 export default function agentBrowserExtension(pi: ExtensionAPI) {
-  let browserSessionStarted = false;
-  let activeBrowserProfile: ReturnType<typeof resolveBrowserProfile> | undefined;
-
-  function getActiveBrowserProfile(): ReturnType<typeof resolveBrowserProfile> {
-    if (!browserSessionStarted) {
-      activeBrowserProfile = resolveBrowserProfile();
-      browserSessionStarted = true;
-    }
-    return activeBrowserProfile!;
-  }
-
-  function resetBrowserSession() {
-    browserSessionStarted = false;
-    activeBrowserProfile = undefined;
-  }
+  const sessions = new Map<string, BrowserSession>();
 
   function handlePersistenceCommand(parts: string[]) {
+    const browserSessionStarted = sessions.size > 0;
     const subcommand = parts[1]?.toLowerCase();
     const usage = "Usage: browser persist on <name> | off | status";
 
@@ -221,6 +259,7 @@ export default function agentBrowserExtension(pi: ExtensionAPI) {
     name: "browser",
     label: "Browser",
     description: TOOL_DESCRIPTION,
+    executionMode: "sequential",
     parameters: Type.Object({
       command: Type.String({ description: "agent-browser command (without 'agent-browser' prefix)" }),
     }),
@@ -297,6 +336,14 @@ export default function agentBrowserExtension(pi: ExtensionAPI) {
     async execute(toolCallId, params, signal, onUpdate, ctx) {
       const commandStr = params.command.trim();
       const parts = parseCommand(commandStr);
+      let alias: string | undefined;
+      let namespace: string | undefined;
+      try {
+        alias = takeOption(parts, "--session");
+        namespace = takeOption(parts, "--namespace") ?? process.env.AGENT_BROWSER_NAMESPACE;
+      } catch (error) {
+        return sessionResult((error as Error).message, true);
+      }
       if (parts.length === 0) {
         return {
           content: [{ type: "text", text: "A browser command is required." }],
@@ -311,6 +358,34 @@ export default function agentBrowserExtension(pi: ExtensionAPI) {
         return handlePersistenceCommand(parts);
       }
 
+      if (hasCloseCommand(parts) && parts.some((arg) => arg === "--all" || arg.startsWith("--all="))) {
+        return sessionResult("Global close is disabled. Close each task-owned session separately.", true);
+      }
+      const batchIndex = parts.indexOf("batch");
+      if (batchIndex >= 0 && parts.slice(batchIndex + 1).some((arg) => hasCloseCommand(parseCommand(arg)))) {
+        return sessionResult("Run close separately after the batch so Pi can track the session.", true);
+      }
+      const external = alias === undefined ? process.env.AGENT_BROWSER_SESSION : undefined;
+      const key = JSON.stringify([namespace, alias, external]);
+      let session = sessions.get(key);
+      const command = action === "--json" ? parts[1]?.toLowerCase() ?? "" : action;
+      const help = parts.some((arg) => arg === "--help" || arg === "-h");
+      const closing = closeCommands.has(command) && !help;
+      if (external && (closing || (action.startsWith("-") && hasCloseCommand(parts)))) {
+        return sessionResult("AGENT_BROWSER_SESSION is externally managed. Close it outside Pi.", true);
+      }
+      if (action === "keep") {
+        if (parts.length !== 1 || !session) {
+          return sessionResult("Use keep after opening a browser session.", true);
+        }
+        session.keep = true;
+        const location = namespace ? ` in namespace ${namespace}` : "";
+        return sessionResult(`Keeping CLI session ${session.name}${location}. CLI idle timeout still applies.`);
+      }
+      if (closing && !session) {
+        return sessionResult("No active browser session to close.");
+      }
+
       if (!resolveAgentBrowser({ env: process.env, platform: process.platform })) {
         const message = `agent-browser CLI was not found in PATH (not installed or not on PATH). Browser commands are unavailable.\n${agentBrowserInstallHint(process.platform)}\nIf already installed, add it to PATH and restart Pi.`;
         if (ctx?.hasUI) {
@@ -323,9 +398,14 @@ export default function agentBrowserExtension(pi: ExtensionAPI) {
         };
       }
 
-      let activeProfile: ReturnType<typeof resolveBrowserProfile>;
       try {
-        activeProfile = getActiveBrowserProfile();
+        session ??= {
+          name: external || `pi-${randomBytes(10).toString("hex")}`,
+          namespace,
+          profilePath: resolveBrowserProfile().profilePath,
+          owned: !external,
+          keep: false,
+        };
       } catch (error) {
         return {
           content: [{
@@ -337,7 +417,7 @@ export default function agentBrowserExtension(pi: ExtensionAPI) {
         };
       }
 
-      if (activeProfile.profilePath && hasProfileOption(parts)) {
+      if (session.profilePath && hasProfileOption(parts)) {
         return {
           content: [{
             type: "text",
@@ -348,29 +428,29 @@ export default function agentBrowserExtension(pi: ExtensionAPI) {
         };
       }
 
-      let result;
-      try {
-        result = await execAgentBrowser(
-          pi,
-          translateAgentBrowserCommand(parts),
-          { signal, timeout: 60000 },
-          activeProfile.profilePath,
-        );
-      } finally {
-        if (action === "close") {
-          resetBrowserSession();
-        }
+      // A failed or interrupted command may already have started the daemon.
+      if (!help && !(command === "session" && parts.includes("list"))) {
+        sessions.set(key, session);
       }
+      if (closing) session.keep = false;
+      const result = await execAgentBrowser(
+        pi,
+        [...sessionArgs(session), ...translateAgentBrowserCommand(parts)],
+        { signal, timeout: 60000 },
+        session.profilePath,
+      );
 
-      if (result.code !== 0) {
-        const errorOutput = (result.stderr || result.stdout).trim();
+      if (result.code !== 0 || result.killed) {
+        const errorOutput = (result.stderr || result.stdout).trim() ||
+          (result.killed ? "Browser command interrupted." : `Command failed with exit code ${result.code}`);
         return {
-          content: [{ type: "text", text: errorOutput || `Command failed with exit code ${result.code}` }],
+          content: [{ type: "text", text: errorOutput }],
           details: { error: errorOutput, exitCode: result.code, command: commandStr },
           isError: true,
         };
       }
 
+      if (closing) sessions.delete(key);
       const output = result.stdout.trim();
 
       // Screenshot: extract path, read file, return as image
@@ -433,15 +513,26 @@ export default function agentBrowserExtension(pi: ExtensionAPI) {
     },
   });
 
-  // Clean up browser on session exit
-  pi.on("session_shutdown", async (_event, _ctx) => {
-    try {
-      const activeProfile = getActiveBrowserProfile();
-      await execAgentBrowser(pi, ["close"], { timeout: 5000 }, activeProfile.profilePath);
-    } catch {
-      // Ignore — browser may already be closed or persistence config may be unavailable
-    } finally {
-      resetBrowserSession();
+  async function cleanup(_event: unknown, ctx: ExtensionContext) {
+    for (const [key, session] of sessions) {
+      if (!session.owned || session.keep) continue;
+      try {
+        const result = await execAgentBrowser(
+          pi, [...sessionArgs(session), "close"], { timeout: 5000 }, session.profilePath,
+        );
+        if (result.code === 0 && !result.killed) {
+          sessions.delete(key);
+          continue;
+        }
+      } catch {
+        // Keep failed closes eligible for retry, including at shutdown.
+      }
+      const message = `Unable to close browser session ${session.name}. Check agent-browser session list.`;
+      if (ctx?.hasUI) ctx.ui.notify(message, "warning");
+      else console.error(message);
     }
-  });
+  }
+
+  pi.on("agent_settled", cleanup);
+  pi.on("session_shutdown", cleanup);
 }

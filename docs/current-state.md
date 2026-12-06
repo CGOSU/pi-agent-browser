@@ -20,7 +20,7 @@
 - `agent-browser doctor`：本机 headless launch 通过。
 - `agent-browser open https://www.baidu.com`：成功。
 - `agent-browser open https://github.com/openai/codex/pull/37261` 后执行 `snapshot -i`：成功。
-- 扩展加载、真实浏览器清理验证及 macOS 下尚未通过的 Windows 路径测试见 [会话记录](session-log.md#2026-12-06-浏览器会话清理)。
+- `npm test` 覆盖 CLI 和 Profile 持久化测试，见 [跨平台路径验证](session-log.md#2026-12-06-跨平台路径测试)。扩展加载及真实浏览器验证见 [浏览器会话清理](session-log.md#2026-12-06-浏览器会话清理)。
 
 ## 未完成事项
 

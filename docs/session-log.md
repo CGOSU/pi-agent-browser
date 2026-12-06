@@ -8,6 +8,11 @@
 
 ## 会话
 
+### 2026-12-06 跨平台路径测试
+
+- 修复下方记录的两项失败。CLI 测试覆盖含空格的目录、多项 Windows PATH 和两种 `%~dp0` 后缀写法。Profile 文件读写改用本机临时路径，保留 Windows 与 POSIX 的路径格式断言。原因见 [跨平台路径陷阱](pitfalls.md#2026-12-06-模拟平台与本机文件路径)。
+- macOS、Node 26.13.1 下，`npm test` 的 22 项测试全部通过，无跳过。`node --check extensions/agent-browser-cli.js` 和 `git diff --check` 通过。未在 Windows 真机运行。
+
 ### 2026-12-06 浏览器会话清理
 
 - 给 Pi 的 `browser` 工具增加按任务关闭和显式保留，见 [使用说明](../README.md#浏览器会话与自动关闭)。

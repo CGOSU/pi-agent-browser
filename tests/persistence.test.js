@@ -20,11 +20,10 @@ import {
   validateProfileName,
 } from "../extensions/persistence.js";
 
-function windowsEnv(root, extra = {}) {
-  return {
-    LOCALAPPDATA: root,
-    ...extra,
-  };
+function localEnv(root) {
+  return process.platform === "win32"
+    ? { LOCALAPPDATA: root }
+    : { HOME: root, XDG_CONFIG_HOME: root, XDG_DATA_HOME: root };
 }
 
 test("builds separate Windows config and local profile paths", () => {
@@ -61,15 +60,15 @@ test("rejects unsafe profile names", () => {
 
 test("defaults to the named default profile when no config exists", () => {
   const root = mkdtempSync(join(tmpdir(), "pi-agent-browser-default-"));
-  const env = windowsEnv(root);
+  const env = localEnv(root);
   try {
     const profilePath = join(root, "pi-agent-browser", "profiles", "default");
-    assert.deepEqual(resolveBrowserProfile({ platform: "win32", env }), {
+    assert.deepEqual(resolveBrowserProfile({ env }), {
       source: "config",
       profileName: "default",
       profilePath,
     });
-    assert.deepEqual(getPersistenceStatus({ platform: "win32", env }), {
+    assert.deepEqual(getPersistenceStatus({ env }), {
       enabled: true,
       source: "config",
       profileName: "default",
@@ -81,26 +80,26 @@ test("defaults to the named default profile when no config exists", () => {
 
 test("enables and disables a named profile without deleting its data", () => {
   const root = mkdtempSync(join(tmpdir(), "pi-agent-browser-persistence-"));
-  const env = windowsEnv(root);
+  const env = localEnv(root);
   try {
-    const enabled = enablePersistence("work", { platform: "win32", env });
+    const enabled = enablePersistence("work", { env });
     assert.equal(existsSync(enabled.profilePath), true);
-    assert.deepEqual(getPersistenceStatus({ platform: "win32", env }), {
+    assert.deepEqual(getPersistenceStatus({ env }), {
       enabled: true,
       source: "config",
       profileName: "work",
     });
-    assert.equal(readFileSync(getPersistencePaths({ platform: "win32", env }).configPath, "utf8"), '{"profile":"work"}\n');
+    assert.equal(readFileSync(getPersistencePaths({ env }).configPath, "utf8"), '{"profile":"work"}\n');
 
     writeFileSync(join(enabled.profilePath, "session-marker"), "kept");
-    disablePersistence({ platform: "win32", env });
+    disablePersistence({ env });
 
     assert.equal(existsSync(join(enabled.profilePath, "session-marker")), true);
-    assert.deepEqual(getPersistenceStatus({ platform: "win32", env }), {
+    assert.deepEqual(getPersistenceStatus({ env }), {
       enabled: false,
       source: "none",
     });
-    assert.deepEqual(readPersistenceConfig({ platform: "win32", env }), { profile: undefined });
+    assert.deepEqual(readPersistenceConfig({ env }), { profile: undefined });
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
@@ -108,17 +107,17 @@ test("enables and disables a named profile without deleting its data", () => {
 
 test("native AGENT_BROWSER_PROFILE overrides the named profile without leaking its path in status", () => {
   const root = mkdtempSync(join(tmpdir(), "pi-agent-browser-native-profile-"));
-  const configuredEnv = windowsEnv(root);
+  const configuredEnv = localEnv(root);
   const nativePath = join(root, "native-profile");
   try {
-    enablePersistence("work", { platform: "win32", env: configuredEnv });
-    const env = windowsEnv(root, { AGENT_BROWSER_PROFILE: nativePath });
+    enablePersistence("work", { env: configuredEnv });
+    const env = { ...configuredEnv, AGENT_BROWSER_PROFILE: nativePath };
 
-    assert.deepEqual(resolveBrowserProfile({ platform: "win32", env }), {
+    assert.deepEqual(resolveBrowserProfile({ env }), {
       source: "environment",
       profilePath: nativePath,
     });
-    const status = getPersistenceStatus({ platform: "win32", env });
+    const status = getPersistenceStatus({ env });
     assert.deepEqual(status, { enabled: true, source: "environment" });
     assert.equal(JSON.stringify(status).includes(nativePath), false);
   } finally {
@@ -128,15 +127,15 @@ test("native AGENT_BROWSER_PROFILE overrides the named profile without leaking i
 
 test("reports a corrupted persistence config instead of silently resetting it", () => {
   const root = mkdtempSync(join(tmpdir(), "pi-agent-browser-corrupt-config-"));
-  const env = windowsEnv(root);
+  const env = localEnv(root);
   try {
-    const configPath = getPersistencePaths({ platform: "win32", env }).configPath;
+    const configPath = getPersistencePaths({ env }).configPath;
     const configDir = join(root, "pi-agent-browser");
     mkdirSync(configDir, { recursive: true });
     writeFileSync(configPath, '{"profile":"../secret"}');
 
     assert.throws(
-      () => readPersistenceConfig({ platform: "win32", env }),
+      () => readPersistenceConfig({ env }),
       /Invalid pi-agent-browser persistence config/,
     );
   } finally {

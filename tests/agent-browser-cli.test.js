@@ -12,30 +12,34 @@ import {
 } from "../extensions/agent-browser-cli.js";
 import { getPersistencePaths } from "../extensions/persistence.js";
 
-test("resolves an agent-browser executable from PATH", () => {
+test("resolves an agent-browser executable from PATH", (t) => {
   const dir = mkdtempSync(join(tmpdir(), "pi-agent-browser-cli-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
   const executable = join(dir, "agent-browser");
   writeFileSync(executable, "fixture");
 
-  assert.deepEqual(resolveAgentBrowser({ platform: "linux", env: { PATH: dir } }), {
+  assert.deepEqual(resolveAgentBrowser({ env: { PATH: dir } }), {
     command: executable,
     args: [],
   });
-  assert.equal(resolveAgentBrowserPath({ platform: "linux", env: { PATH: dir } }), executable);
+  assert.equal(resolveAgentBrowserPath({ env: { PATH: dir } }), executable);
 });
 
-test("resolves the target executable behind the Windows npm shim", () => {
-  const dir = mkdtempSync(join(tmpdir(), "pi-agent-browser-cli-win-"));
+test("resolves the target executable behind the Windows npm shim", (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "pi-agent-browser-cli win-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
   const shim = join(dir, "agent-browser.cmd");
   const target = join(dir, "node_modules", "agent-browser", "bin", "agent-browser-win32-x64.exe");
   mkdirSync(join(dir, "node_modules", "agent-browser", "bin"), { recursive: true });
   writeFileSync(target, "fixture");
-  writeFileSync(shim, `@echo off\n"%~dp0node_modules\\agent-browser\\bin\\agent-browser-win32-x64.exe" %*\n`);
-
-  assert.deepEqual(resolveAgentBrowser({ platform: "win32", env: { PATH: dir } }), {
-    command: target,
-    args: [],
-  });
+  const env = { PATH: [join(dir, "missing"), dir].join(";") };
+  for (const prefix of ["%~dp0", "%~dp0\\"]) {
+    writeFileSync(shim, `@echo off\n"${prefix}node_modules\\agent-browser\\bin\\agent-browser-win32-x64.exe" %*\n`);
+    assert.deepEqual(resolveAgentBrowser({ platform: "win32", env }), {
+      command: target,
+      args: [],
+    });
+  }
 });
 
 test("maps the QR command to an inline screenshot", () => {

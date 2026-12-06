@@ -20,7 +20,7 @@
   "homepage": "https://github.com/CGOSU/pi-agent-browser#readme",
   "type": "module",
   "scripts": {
-    "test": "node --test tests/agent-browser-cli.test.js"
+    "test": "node --test tests/agent-browser-cli.test.js tests/persistence.test.js"
   },
   "engines": {
     "node": ">=20.0.0"

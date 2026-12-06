@@ -1,13 +1,9 @@
 import { existsSync, readFileSync } from "node:fs";
-import { delimiter, dirname, join, resolve, win32 } from "node:path";
-
-function pathApi(platform) {
-  return platform === "win32" ? win32 : { join, resolve, dirname };
-}
+import { dirname, join, resolve, sep } from "node:path";
 
 function pathEntries(env, platform) {
   const pathValue = env.PATH || "";
-  const separator = platform === "win32" ? ";" : delimiter;
+  const separator = platform === "win32" ? ";" : ":";
   return pathValue.split(separator).filter(Boolean);
 }
 
@@ -25,20 +21,20 @@ function resolveWindowsShim(shimPath, platform) {
 
   const target = source.match(/"%~dp0([^\"]+)"/i)?.[1];
   if (!target) return undefined;
-  const executable = resolve(dirname(shimPath), target);
+  // %~dp0 is the shim directory. Interpret its suffix as a Windows path on any host.
+  const executable = resolve(join(dirname(shimPath), target.replaceAll("\\", sep)));
   if (!existsSync(executable)) return undefined;
   return { command: executable, args: [] };
 }
 
 export function resolveAgentBrowser({ env = process.env, platform = process.platform } = {}) {
-  const api = pathApi(platform);
   const names = platform === "win32"
     ? ["agent-browser.exe", "agent-browser.cmd", "agent-browser"]
     : ["agent-browser"];
 
   for (const directory of pathEntries(env, platform)) {
     for (const name of names) {
-      const candidate = api.join(directory, name);
+      const candidate = join(directory, name);
       if (!existsSync(candidate)) continue;
       const resolved = resolveWindowsShim(candidate, platform);
       if (resolved) return resolved;

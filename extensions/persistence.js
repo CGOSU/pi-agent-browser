@@ -1,188 +1,87 @@
-import {
-  chmodSync,
-  existsSync,
-  mkdirSync,
-  readFileSync,
-  writeFileSync,
-} from "node:fs";
-import { join, posix, win32 } from "node:path";
+import { chmodSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { posix, win32 } from "node:path";
 
-const APP_DIRECTORY = "pi-agent-browser";
-const CONFIG_FILE = "config.json";
-const PROFILE_DIRECTORY = "profiles";
-const DEFAULT_PROFILE_NAME = "default";
-const PROFILE_NAME_PATTERN = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
-const MAX_PROFILE_NAME_LENGTH = 64;
+const APP_DIR = "pi-agent-browser";
+const PROFILE_RE = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
+const WIN_RESERVED_RE = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])$/;
+const apiFor = (platform) => (platform === "win32" ? win32 : posix);
+const norm = (o = {}) => ({ env: o.env ?? process.env, platform: o.platform ?? process.platform });
 
-function normalizeOptions(options = {}) {
-  return {
-    env: options.env ?? process.env,
-    platform: options.platform ?? process.platform,
-  };
-}
-
-function pathApi(platform) {
-  return platform === "win32" ? win32 : posix;
-}
-
-function requiredEnv(env, name) {
-  const value = env[name];
-  if (typeof value !== "string" || value.length === 0) {
-    throw new Error(`The ${name} environment variable is required for browser persistence.`);
-  }
-  return value;
-}
+const reqEnv = (env, name) => {
+  if (typeof env[name] !== "string" || !env[name]) throw new Error(`The ${name} environment variable is required for browser persistence.`);
+  return env[name];
+};
 
 export function getPersistencePaths(options = {}) {
-  const { env, platform } = normalizeOptions(options);
-  const api = pathApi(platform);
-
+  const { env, platform } = norm(options), api = apiFor(platform);
   if (platform === "win32") {
-    const root = api.join(requiredEnv(env, "LOCALAPPDATA"), APP_DIRECTORY);
-    return {
-      configPath: api.join(root, CONFIG_FILE),
-      profileRoot: api.join(root, PROFILE_DIRECTORY),
-    };
+    const root = api.join(reqEnv(env, "LOCALAPPDATA"), APP_DIR);
+    return { configPath: api.join(root, "config.json"), profileRoot: api.join(root, "profiles") };
   }
-
-  const home = requiredEnv(env, "HOME");
-  const configRoot = env.XDG_CONFIG_HOME || api.join(home, ".config");
-  const dataRoot = env.XDG_DATA_HOME || api.join(home, ".local", "share");
-  return {
-    configPath: api.join(configRoot, APP_DIRECTORY, CONFIG_FILE),
-    profileRoot: api.join(dataRoot, APP_DIRECTORY, PROFILE_DIRECTORY),
-  };
+  const configRoot = env.XDG_CONFIG_HOME || api.join(reqEnv(env, "HOME"), ".config");
+  const dataRoot = env.XDG_DATA_HOME || api.join(reqEnv(env, "HOME"), ".local", "share");
+  return { configPath: api.join(configRoot, APP_DIR, "config.json"), profileRoot: api.join(dataRoot, APP_DIR, "profiles") };
 }
 
 export function validateProfileName(name) {
-  if (
-    typeof name !== "string" ||
-    name.length === 0 ||
-    name.length > MAX_PROFILE_NAME_LENGTH ||
-    !PROFILE_NAME_PATTERN.test(name)
-  ) {
-    throw new Error(
-      "Profile name must be 1-64 characters using lowercase letters, numbers, and single hyphens.",
-    );
+  if (typeof name !== "string" || !name || name.length > 64 || !PROFILE_RE.test(name) || WIN_RESERVED_RE.test(name)) {
+    throw new Error("Profile name must be 1-64 characters using lowercase letters, numbers, and single hyphens.");
   }
   return name;
 }
 
-function getNativeProfile(env) {
-  const value = typeof env.AGENT_BROWSER_PROFILE === "string"
-    ? env.AGENT_BROWSER_PROFILE.trim()
-    : "";
-  return value || undefined;
-}
-
-function readConfigFile(configPath) {
-  if (!existsSync(configPath)) {
-    return { profile: undefined };
+function loadConfig(configPath) {
+  let raw;
+  try { raw = readFileSync(configPath, "utf8"); } catch (err) {
+    if (err?.code === "ENOENT") return { exists: false, profile: undefined };
+    throw new Error("Invalid pi-agent-browser persistence config.");
   }
-
   try {
-    const parsed = JSON.parse(readFileSync(configPath, "utf8"));
-    if (
-      parsed === null ||
-      typeof parsed !== "object" ||
-      Array.isArray(parsed) ||
-      Object.keys(parsed).some((key) => key !== "profile")
-    ) {
-      throw new Error("invalid shape");
-    }
-    if (parsed.profile === undefined) {
-      return { profile: undefined };
-    }
-    return { profile: validateProfileName(parsed.profile) };
+    const p = JSON.parse(raw);
+    if (!p || typeof p !== "object" || Array.isArray(p) || Object.keys(p).some((k) => k !== "profile")) throw 0;
+    return { exists: true, profile: p.profile === undefined ? undefined : validateProfileName(p.profile) };
   } catch {
     throw new Error("Invalid pi-agent-browser persistence config.");
   }
 }
 
-export function readPersistenceConfig(options = {}) {
-  const { configPath } = getPersistencePaths(options);
-  return readConfigFile(configPath);
-}
+export const readPersistenceConfig = (options = {}) => ({ profile: loadConfig(getPersistencePaths(options).configPath).profile });
 
-function profilePath(name, options) {
-  const { platform } = normalizeOptions(options);
-  const { profileRoot } = getPersistencePaths(options);
-  return pathApi(platform).join(profileRoot, validateProfileName(name));
-}
-
-function writeConfig(options, config) {
-  const { platform } = normalizeOptions(options);
-  const { configPath } = getPersistencePaths(options);
-  const api = pathApi(platform);
-  mkdirSync(api.dirname(configPath), { recursive: true, mode: 0o700 });
+function writeConfig(o, config) {
+  const { configPath } = getPersistencePaths(o);
+  mkdirSync(apiFor(o.platform).dirname(configPath), { recursive: true, mode: 0o700 });
   writeFileSync(configPath, `${JSON.stringify(config)}\n`, { encoding: "utf8", mode: 0o600 });
-  if (platform !== "win32") {
-    chmodSync(configPath, 0o600);
-  }
+  if (o.platform !== "win32") chmodSync(configPath, 0o600);
 }
 
 export function enablePersistence(name, options = {}) {
-  const normalized = normalizeOptions(options);
-  const validName = validateProfileName(name);
-  const profile = profilePath(validName, normalized);
-  mkdirSync(profile, { recursive: true, mode: 0o700 });
-  writeConfig(normalized, { profile: validName });
-  return {
-    profileName: validName,
-    profilePath: profile,
-  };
+  const o = norm(options);
+  const profileName = validateProfileName(name);
+  const profilePath = apiFor(o.platform).join(getPersistencePaths(o).profileRoot, profileName);
+  mkdirSync(profilePath, { recursive: true, mode: 0o700 });
+  writeConfig(o, { profile: profileName });
+  return { profileName, profilePath };
 }
 
 export function disablePersistence(options = {}) {
-  const normalized = normalizeOptions(options);
-  writeConfig(normalized, {});
-  return getPersistenceStatus(normalized);
+  const o = norm(options);
+  writeConfig(o, {});
+  return getPersistenceStatus(o);
 }
 
 export function resolveBrowserProfile(options = {}) {
-  const normalized = normalizeOptions(options);
-  const nativeProfile = getNativeProfile(normalized.env);
-  if (nativeProfile) {
-    return {
-      source: "environment",
-      profilePath: nativeProfile,
-    };
-  }
-
-  const { profile } = readPersistenceConfig(normalized);
-  if (profile) {
-    return {
-      source: "config",
-      profileName: profile,
-      profilePath: profilePath(profile, normalized),
-    };
-  }
-
-  // A missing config means the default profile is enabled; an existing empty
-  // config is the explicit `persist off` state.
-  const { configPath } = getPersistencePaths(normalized);
-  if (!existsSync(configPath)) {
-    return {
-      source: "config",
-      profileName: DEFAULT_PROFILE_NAME,
-      profilePath: profilePath(DEFAULT_PROFILE_NAME, normalized),
-    };
-  }
-
-  return { source: "none" };
+  const o = norm(options);
+  const native = typeof o.env.AGENT_BROWSER_PROFILE === "string" ? o.env.AGENT_BROWSER_PROFILE.trim() : "";
+  if (native) return { source: "environment", profilePath: native };
+  const { configPath, profileRoot } = getPersistencePaths(o);
+  const { exists, profile } = loadConfig(configPath);
+  const name = profile ?? (!exists ? "default" : undefined);
+  return name ? { source: "config", profileName: name, profilePath: apiFor(o.platform).join(profileRoot, name) } : { source: "none" };
 }
 
 export function getPersistenceStatus(options = {}) {
-  const resolved = resolveBrowserProfile(options);
-  if (resolved.source === "config") {
-    return {
-      enabled: true,
-      source: "config",
-      profileName: resolved.profileName,
-    };
-  }
-  return {
-    enabled: resolved.source !== "none",
-    source: resolved.source,
-  };
+  const r = resolveBrowserProfile(options);
+  return r.source === "config"
+    ? { enabled: true, source: "config", profileName: r.profileName }
+    : { enabled: r.source !== "none", source: r.source };
 }

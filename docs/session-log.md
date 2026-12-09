@@ -8,6 +8,56 @@
 
 ## 会话
 
+### 2026-12-09 重构、原生二进制解包与属性测试
+
+- 完成：
+  - 将 `extensions/` 总行数由 788 行精简至 382 行（-51.5%，非空非注释 SLOC 693 → 342，-50.6%），保持所有导出接口和现有测试兼容。
+  - 在 `extensions/agent-browser-cli.js` 增加 `agent-browser.js` 包装脚本到同目录原生二进制的直接解包；消除每条命令对 PATH 的重复扫描与 `resolveBrowserProfile` 的重复文件探测；`cleanup` 改为并发关闭并加防重入锁。
+  - 修复隐式不变量审计发现的 11 类反例：大小写 `BATCH "close --all"` 绕过、前导全局参数（如 `--headed close` / `--headed qr` / `--json screenshot`）漏判、空引号命令 `""` 绕过、多行或含 ANSI 颜色的截图路径提取失败、空白 `AGENT_BROWSER_SESSION`/`AGENT_BROWSER_NAMESPACE`、PATH 目录同名与 `"%~dp0\\"` 误判、Windows 大小写 `Path` 与引号 PATH、仅设置 XDG 变量时仍强依赖 `HOME`、以及 Windows 保留设备名作为 Profile 名称。
+  - 新增 `tests/properties.test.js`（15 组确定性随机属性测试，覆盖历史提交中所有已修复缺陷与多实例会话状态机），并接入 `npm test`。
+- 验证：
+  - `npm test`：37 项全部通过（原 22 项 + 15 组属性测试），0 失败、0 跳过。
+  - `node --check extensions/agent-browser-cli.js && node --check extensions/persistence.js`、`pi -ne -e ./extensions/index.ts --help`、`npm pack --dry-run`、`git diff --check` 均通过。
+  - macOS 本机实测（agent-browser 0.40.0，中位数）：`--version` 102.68 ms → 2.08 ms（49.4x）；热会话 `get title` 123.8 ms → 4.9 ms（25.3x）、`snapshot -i` 131.2 ms → 13.3 ms（9.9x）、`open about:blank` 155.2 ms → 17.9 ms（8.7x）、三步热操作合计 406.6 ms → 36.2 ms（11.2x，配合 `batch --bail` 为 30.5 ms / 13.3x）；冷启动首开 Chromium 604.2 ms → 516.7 ms（受限于浏览器进程启动下限）。
+- 遗留：未在 Windows 真机运行；端到端任务仍受模型往返和 Chromium 冷启动下限约束。
+
+### 2026-12-09 页面调试优化对照
+
+- 沿用下方[分段计时](#2026-12-09-页面调试分段计时)的模型、思考档位、本地 HTTP 表单及验证方式，每次使用新 Profile。先按逐步、批处理、批处理、逐步的顺序测试，再测两次带等待条件的批处理。所有运行均校验了服务端实收字段、工具读到的随机回执和模型最终回答。
+
+| Pi 执行方式 | 每次模型请求数 | 两次任务耗时（秒） |
+| --- | ---: | ---: |
+| 逐步操作 | 7 | 13.689、13.685 |
+| 批处理后直接读页面 | 5 | 15.747、13.770 |
+| 批处理并等待结果元素 | 4 | 9.757、9.981 |
+
+- 带等待的两批命令分别执行 `open → snapshot -i` 和 `fill → click → wait main → get text body`，最后单独 `close`。直接读取的两轮都额外执行了 `get`，复现见[批处理点击后可能读到旧页面](pitfalls.md#2026-12-09-批处理点击后可能读到旧页面)。表中按 `agent_start` 到 `agent_end` 计时，包含最终答复。
+- 另用固定定位器直接脚本化执行 `agent-browser batch --bail`，在同一批中打开、读快照、填写、提交、等待和读取回执，单独执行 `close`。三次新会话从启动 CLI 到关闭完成分别用时 0.950、0.893、0.950 秒，字段及随机回执均通过校验。此组跳过 Pi 和模型，反映已知步骤的重复执行成本。本次未对 Chrome DevTools MCP 测速。
+
+### 2026-12-09 页面调试分段计时
+
+- 在 macOS 上从临时目录启动 `pi --mode json -p --no-session -ne -ns -nc -np --no-mcp --no-themes --no-approve -e <仓库>/extensions/index.ts --tools browser <任务>`。本地 HTTP 表单接收指定文本后生成随机回执。使用临时浏览器 Profile，同一会话内每轮模型只发一条命令。服务端收到正确字段，浏览器读到回执，模型最终答复与回执一致，`close` 成功。
+- 本次模型为 `gpt-6.2-sol`，思考档位 `medium`。Pi JSON 事件中每个助手消息的 `message.durationMs`（模型请求往返）和对应的 `tool_execution_end.durationMs`（浏览器工具执行）如下。按工具调用 ID 配对，另用单调时钟核对事件顺序和总耗时。
+
+| 操作 | 模型往返（ms） | 浏览器工具（ms） |
+| --- | ---: | ---: |
+| 打开表单 | 2744 | 747 |
+| 读取交互快照 | 1496 | 192 |
+| 填写字段 | 2018 | 150 |
+| 点击提交 | 1731 | 155 |
+| 读取回执 | 1227 | 166 |
+| 关闭会话 | 1593 | 329 |
+| 回复回执 | 1309 | — |
+| 合计 | 12118 | 1739 |
+
+- `agent_start` 到 `agent_end` 共 13.878 s，模型往返占 87.3%，浏览器工具占 12.5%，其余约 0.021 s。启动 Pi 到进程退出共 16.522 s，其中进入任务前 0.326 s、任务结束到进程退出 2.318 s。这是单次本地表单测量，未覆盖公网导航或截图。
+
+### 2026-12-09 浏览器命令耗时排查
+
+- 在 macOS 上用 agent-browser 0.40.0 和临时 Profile 连续测了三轮。每轮使用独立的 `--session`，记录从启动 CLI 到命令返回的实际耗时。
+- 三轮中位数分别为首次 `open about:blank` 591 ms，同会话再次 `open about:blank` 125 ms，`snapshot -i` 117 ms，`get title` 107 ms，`close` 211 ms。各轮均正常关闭。
+- 空白页测量只覆盖本机 CLI 和浏览器。包含模型和 Pi 工具调度的测量见[页面调试分段计时](#2026-12-09-页面调试分段计时)。
+
 ### 2026-12-06 跨平台路径测试
 
 - 修复下方记录的两项失败。CLI 测试覆盖含空格的目录、多项 Windows PATH 和两种 `%~dp0` 后缀写法。Profile 文件读写改用本机临时路径，保留 Windows 与 POSIX 的路径格式断言。原因见 [跨平台路径陷阱](pitfalls.md#2026-12-06-模拟平台与本机文件路径)。

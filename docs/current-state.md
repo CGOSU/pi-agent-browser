@@ -8,7 +8,7 @@
 ## 当前事实
 
 - `extensions/index.ts` 注册 `browser` 工具，并直接安全调用 PATH 中的 `agent-browser` 可执行文件。
-- Windows 下会解析 npm 生成的 `agent-browser.cmd`，直接启动其目标可执行文件，不让用户命令参数经过 `cmd.exe`。
+- Windows 下会解析 npm 生成的 `agent-browser.cmd`，直接启动其目标可执行文件，不让用户命令参数经过 `cmd.exe`；当 PATH 指向 `agent-browser.js` 包装脚本且同目录存在可执行的平台原生二进制时，直接解包调用原生二进制以消除每条命令的 Node 启动开销。
 - 默认不自动安装 npm 包、不下载浏览器、不启动 PinchTab 或 Obscura。
 - `agent-browser` 负责 Chrome for Testing 的安装、启动和网络代理。扩展管理自建会话的关闭与保留，见 [浏览器会话与自动关闭](../README.md#浏览器会话与自动关闭)。
 - 截图会读取 agent-browser 生成的图片并作为 Pi inline image 返回，同时在文本结果中附带 PNG 保存路径；`browser qr` 当前仍是截图别名，尚未自动定位或裁剪二维码。不支持 Kitty/iTerm2 图像协议的终端只显示截图保存路径；过大的文本输出会保存到临时文件并截断展示。扫码截图约束及待办见 `docs/decisions.md`。
@@ -20,7 +20,7 @@
 - `agent-browser doctor`：本机 headless launch 通过。
 - `agent-browser open https://www.baidu.com`：成功。
 - `agent-browser open https://github.com/openai/codex/pull/37261` 后执行 `snapshot -i`：成功。
-- `npm test` 覆盖 CLI 和 Profile 持久化测试，见 [跨平台路径验证](session-log.md#2026-12-06-跨平台路径测试)。扩展加载及真实浏览器验证见 [浏览器会话清理](session-log.md#2026-12-06-浏览器会话清理)。
+- `npm test` 覆盖 CLI、Profile 持久化及历史缺陷属性测试（共 37 项），见 [重构、原生二进制解包与属性测试](session-log.md#2026-12-09-重构原生二进制解包与属性测试)。扩展加载及真实浏览器验证见 [浏览器会话清理](session-log.md#2026-12-06-浏览器会话清理)。
 
 ## 未完成事项
 

@@ -14,6 +14,20 @@
 
 ## 已知问题
 
+### 2026-12-09 PATH 中的 agent-browser.js 包装脚本带来约 100 ms 固定开销
+
+- 日期：2026-12-09
+- 现象：本机 `agent-browser` 热会话单条命令耗时 107–155 ms，即使 `get title` 或 `--version` 也不低于 100 ms。
+- 根因：`/opt/homebrew/bin/agent-browser` 软链接指向 `agent-browser.js`（Node.js 包装脚本），而非直接指向同目录的原生 Rust 二进制 `agent-browser-darwin-arm64`，导致每次调用先启动一次完整 Node 进程。
+- 修复：`extensions/agent-browser-cli.js` 在解析 PATH 时对指向 `agent-browser.js` 的入口检测同目录且具可执行权限的平台原生二进制并直接调用，缺失或不可执行时自动回退原包装脚本。
+- 验证：macOS 本机 7 次中位数 `--version` 从 102.68 ms 降至 2.08 ms（49.4x），热会话 `get title` 从 123.8 ms 降至 4.9 ms（25.3x）；`tests/properties.test.js` 覆盖多平台解包与安全回退。
+
+### 2026-12-09 批处理点击后可能读到旧页面
+
+在 agent-browser 0.40.0 中，将表单提交按钮的 `click` 和 `get text body` 排在同一条 `batch --bail` 中，两条命令都可能成功，但读取发生时新页面的回执还没出现。`--bail` 处理命令失败，无法判断页面是否进入预期状态。应在读取前等待能区分新旧状态的元素或内容。
+
+本地表单交错验证中，直接读取有 3/3 次缺少回执，紧接着单独读取都拿到了回执。在同一批内插入 `wait main` 后 3/3 次直接读到回执。该测试页只在结果页包含 `main`，其他页面需要选择其实际结果标志。
+
 ### 2026-12-06 模拟平台与本机文件路径
 
 在 POSIX 系统上，反斜杠是合法的文件名字符。用 Windows 规则拼接本机临时目录后直接读写，可能找不到文件，也可能把文件写到工作目录，导致临时目录清理遗漏。纯路径断言可以指定目标平台。真实文件读写使用宿主路径，解析 Windows npm shim 时将 `%~dp0` 后的路径按相对路径拼回脚本目录。见 [验证记录](session-log.md#2026-12-06-跨平台路径测试)。

@@ -1,6 +1,6 @@
 {
   "name": "pi-agent-browser",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Browser automation tool for pi — interactive browsing via agent-browser CLI, screenshots with inline vision, and session cleanup",
   "keywords": [
     "pi-package",
@@ -20,7 +20,7 @@
   "homepage": "https://github.com/CGOSU/pi-agent-browser#readme",
   "type": "module",
   "scripts": {
-    "test": "node --test tests/agent-browser-cli.test.js tests/persistence.test.js"
+    "test": "node --test tests/agent-browser-cli.test.js tests/persistence.test.js tests/properties.test.js"
   },
   "engines": {
     "node": ">=20.0.0"

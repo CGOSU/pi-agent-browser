@@ -8,6 +8,12 @@
 
 ## 已确认决策
 
+### 2026-12-11：持久化 Profile 被占用时新会话自动回退为临时隔离配置
+
+- 决定：创建自管浏览器会话时，若目标持久化 Profile 已被同进程其他活跃会话或本机存活的 Chrome 进程锁定（POSIX `SingletonLock` / Windows `lockfile`，以及并发启动竞态触发的 Chrome `exit code: 21`），当前新会话自动回退为不传 `--profile` 的独立临时配置并在首条命令与 UI 警告中提示；首次自动启动浏览器失败（`Auto-launch failed`）时立即执行 `close` 回收空守护进程。
+- 原因：`--session <alias>` 与多 Pi 实例都会拉起独立的 Chrome 主进程，而 Chrome `ProcessSingleton` 禁止多个主进程共用同一 `--user-data-dir`；此前直接注入同一全局 Profile 会导致后续会话反复以 `exit code: 21` 失败并残留无浏览器的守护进程。
+- 约束：回退仅作用于当前冲突会话，不修改磁盘 `config.json` 或已有 Profile 数据；同机已退出的崩溃残留 `SingletonLock` 不视为占用，交由 Chrome 正常接管；外部 `AGENT_BROWSER_SESSION` 不做回退干预；提示信息不得暴露 `AGENT_BROWSER_PROFILE` 原始路径。本条细化 2026-09-06 与 2026-12-06 决策在并发会话下的冲突处理。
+
 ### 2026-12-06 浏览器任务结束时按会话清理
 
 - 扩展为自己管理的浏览器生成独立 CLI 会话名。`--session` 在扩展内作为别名，避免同名任务互相关闭。没有别名且设置了 `AGENT_BROWSER_SESSION` 时，按外部会话处理。每个会话单独锁定 Profile。

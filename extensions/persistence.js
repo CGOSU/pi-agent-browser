@@ -1,4 +1,5 @@
-import { chmodSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { chmodSync, closeSync, lstatSync, mkdirSync, openSync, readFileSync, readlinkSync, writeFileSync } from "node:fs";
+import { hostname } from "node:os";
 import { posix, win32 } from "node:path";
 
 const APP_DIR = "pi-agent-browser";
@@ -84,4 +85,25 @@ export function getPersistenceStatus(options = {}) {
   return r.source === "config"
     ? { enabled: true, source: "config", profileName: r.profileName }
     : { enabled: r.source !== "none", source: r.source };
+}
+
+export function isProfileLocked(profilePath, options = {}) {
+  if (typeof profilePath !== "string" || !profilePath) return false;
+  const platform = options.platform ?? process.platform, api = apiFor(platform);
+  if (platform === "win32") {
+    const open = options.openFile ?? ((p) => { const fd = openSync(p, "r"); closeSync(fd); });
+    try { open(api.join(profilePath, "lockfile")); return false; }
+    catch (err) { return err?.code !== "ENOENT" && err?.code !== "ENOTDIR"; }
+  }
+  let target;
+  try { target = (options.readlink ?? readlinkSync)(api.join(profilePath, "SingletonLock")); }
+  catch (err) { return err?.code !== "ENOENT" && err?.code !== "ENOTDIR"; }
+  const m = /^(.*)-(\d+)$/.exec(target), pid = m ? Number(m[2]) : 0;
+  if (!m || !m[1] || !Number.isSafeInteger(pid) || pid <= 0) return true;
+  if (m[1] === (options.hostname ?? hostname())) {
+    if (options.isPidAlive) return Boolean(options.isPidAlive(pid));
+    try { process.kill(pid, 0); return true; } catch (err) { return err?.code !== "ESRCH"; }
+  }
+  try { (options.lstat ?? lstatSync)(api.join(profilePath, "SingletonSocket")); return true; }
+  catch (err) { return err?.code !== "ENOENT" && err?.code !== "ENOTDIR"; }
 }

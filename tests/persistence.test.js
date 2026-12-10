@@ -5,9 +5,10 @@ import {
   mkdtempSync,
   readFileSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
-import { tmpdir } from "node:os";
+import { hostname, tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import {
@@ -15,6 +16,7 @@ import {
   enablePersistence,
   getPersistencePaths,
   getPersistenceStatus,
+  isProfileLocked,
   readPersistenceConfig,
   resolveBrowserProfile,
   validateProfileName,
@@ -141,4 +143,43 @@ test("reports a corrupted persistence config instead of silently resetting it", 
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
+});
+
+test("detects active Chrome profile locks and ignores stale crash locks across platforms", (t) => {
+  const root = mkdtempSync(join(tmpdir(), "pi-agent-browser-lock-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+
+  assert.equal(isProfileLocked(""), false);
+  assert.equal(isProfileLocked(join(root, "missing")), false);
+
+  if (process.platform !== "win32") {
+    const liveDir = join(root, "live");
+    mkdirSync(liveDir);
+    symlinkSync(`${hostname()}-${process.pid}`, join(liveDir, "SingletonLock"));
+    assert.equal(existsSync(join(liveDir, "SingletonLock")), false);
+    assert.equal(isProfileLocked(liveDir), true);
+
+    const staleDir = join(root, "stale");
+    mkdirSync(staleDir);
+    symlinkSync(`${hostname()}-999999`, join(staleDir, "SingletonLock"));
+    assert.equal(isProfileLocked(staleDir, { isPidAlive: () => false }), false);
+
+    const remoteDir = join(root, "remote");
+    mkdirSync(remoteDir);
+    symlinkSync("other-host.local-4242", join(remoteDir, "SingletonLock"));
+    assert.equal(isProfileLocked(remoteDir, { hostname: "my-host.local" }), false);
+    symlinkSync("/tmp/nonexistent-chrome.sock", join(remoteDir, "SingletonSocket"));
+    assert.equal(isProfileLocked(remoteDir, { hostname: "my-host.local" }), true);
+
+    const fileLockDir = join(root, "regular-file");
+    mkdirSync(fileLockDir);
+    writeFileSync(join(fileLockDir, "SingletonLock"), "not-a-symlink");
+    assert.equal(isProfileLocked(fileLockDir), true);
+  }
+
+  const errWith = (code) => () => { const e = new Error(code); e.code = code; throw e; };
+  assert.equal(isProfileLocked("C:\\profiles\\work", { platform: "win32", openFile: errWith("ENOENT") }), false);
+  assert.equal(isProfileLocked("C:\\profiles\\work", { platform: "win32", openFile: () => {} }), false);
+  assert.equal(isProfileLocked("C:\\profiles\\work", { platform: "win32", openFile: errWith("EBUSY") }), true);
+  assert.equal(isProfileLocked("C:\\profiles\\work", { platform: "win32", openFile: errWith("EPERM") }), true);
 });

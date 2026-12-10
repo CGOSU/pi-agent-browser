@@ -13,6 +13,7 @@ import {
   enablePersistence,
   getPersistencePaths,
   getPersistenceStatus,
+  isProfileLocked,
   readPersistenceConfig,
   resolveBrowserProfile,
   validateProfileName,
@@ -652,11 +653,16 @@ test("property [bug 961e720]: stateful session lifecycle model preserves all iso
               } else {
                 assert.equal(cliName, ext);
               }
-              model.set(key, { cliName, profilePath: currentProfile, owned, keep: false });
+              const busyInInstance = owned && Boolean(currentProfile) && [...model.values()].some((v) => v.profilePath === currentProfile);
+              const assignedProfile = busyInInstance ? undefined : currentProfile;
+              model.set(key, { cliName, profilePath: assignedProfile, owned, keep: false });
             }
             const entry = model.get(key);
             assert.equal(cliName, entry.cliName);
             assert.equal(usedProfile, entry.profilePath);
+            // Mutual-exclusion invariant: no two owned sessions in the same Pi instance hold the same profilePath
+            const ownedProfiles = [...model.values()].filter((v) => v.owned && v.profilePath).map((v) => v.profilePath);
+            assert.equal(new Set(ownedProfiles).size, ownedProfiles.length);
             pi.execResult = { code: 0, stdout: "ok", stderr: "" };
             continue;
           }
@@ -739,6 +745,167 @@ test("property: translateAgentBrowserCommand only rewrites command-position qr",
       assert.deepEqual(out, [...flags, "screenshot", ...rest]);
     } else {
       assert.deepEqual(out, input);
+    }
+  });
+});
+
+// ============================================================================
+// 16. Cross-platform isProfileLocked decision-table property test
+// ============================================================================
+test("property: isProfileLocked accurately classifies live, stale, remote, malformed, and Win32 locks", async () => {
+  await forAll(250, 1015, (rng) => ({
+    platform: rng.pick(["darwin", "linux", "win32"]),
+    host: `${rng.str("abc-01", 2, 10)}.local`,
+    otherHost: `other-${rng.str("xyz-02", 2, 8)}.local`,
+    pid: rng.int(1, 200000),
+    alive: rng.bool(),
+    sameHost: rng.bool(),
+    hasSocket: rng.bool(),
+    lockKind: rng.pick(["missing", "enotdir", "valid", "malformed", "zero-pid", "regular-file", "ebusy", "eperm"]),
+  }), (s) => {
+    const errFn = (code) => () => { const e = new Error(code); e.code = code; throw e; };
+    if (s.platform === "win32") {
+      const openFile = s.lockKind === "missing" ? errFn("ENOENT")
+        : s.lockKind === "enotdir" ? errFn("ENOTDIR")
+        : s.lockKind === "ebusy" ? errFn("EBUSY")
+        : s.lockKind === "eperm" ? errFn("EPERM")
+        : () => {};
+      const expected = s.lockKind === "ebusy" || s.lockKind === "eperm";
+      assert.equal(isProfileLocked("C:\\Users\\u\\profile", { platform: "win32", openFile }), expected);
+      return;
+    }
+
+    const targetHost = s.sameHost ? s.host : s.otherHost;
+    const readlink = s.lockKind === "missing" ? errFn("ENOENT")
+      : s.lockKind === "enotdir" ? errFn("ENOTDIR")
+      : s.lockKind === "regular-file" ? errFn("EINVAL")
+      : s.lockKind === "ebusy" ? errFn("EBUSY")
+      : s.lockKind === "eperm" ? errFn("EACCES")
+      : s.lockKind === "malformed" ? () => "no-pid-here"
+      : s.lockKind === "zero-pid" ? () => `${targetHost}-0`
+      : () => `${targetHost}-${s.pid}`;
+    const lstat = s.hasSocket ? () => ({}) : errFn("ENOENT");
+    const actual = isProfileLocked("/tmp/prof", {
+      platform: s.platform,
+      hostname: s.host,
+      readlink,
+      lstat,
+      isPidAlive: () => s.alive,
+    });
+    const expected = s.lockKind === "missing" || s.lockKind === "enotdir" ? false
+      : s.lockKind !== "valid" ? true
+      : s.sameHost ? s.alive
+      : s.hasSocket;
+    assert.equal(actual, expected);
+  });
+});
+
+// ============================================================================
+// 17. Multi-instance disk SingletonLock & TOCTOU race-recovery property test
+// ============================================================================
+test("property: concurrent Pi instances and --session aliases never fail on SingletonLock or leak empty daemons", async (t) => {
+  if (process.platform === "win32") return t.skip("POSIX SingletonLock symlink simulation");
+  const mod = await loadExtensionModule();
+  if (!mod) return t.skip("TypeScript execution unavailable");
+
+  await forAll(25, 1016, (rng) => ({
+    useNativeEnv: rng.bool(0.3),
+    steps: Array.from({ length: rng.int(10, 18) }, () => ({
+      inst: rng.int(0, 1),
+      alias: rng.pick([undefined, "order-audit", "finance-lookup"]),
+      op: rng.pick(["open", "snapshot", "close", "settled"]),
+      hideDiskLockForRace: rng.bool(0.35),
+    })),
+  }), async ({ useNativeEnv, steps }) => {
+    const root = mkdtempSync(join(tmpdir(), "prop-lockrace-"));
+    try {
+      const nativeSecret = join(root, "secret-native-profile-dir");
+      await withEnv(root, async () => {
+        // Simulated real Chrome daemon table: sessionName -> { profilePath?, hasBrowser }
+        const daemons = new Map();
+        const lockedProfiles = new Map(); // profilePath -> sessionName
+        let hideDiskLock = false;
+        const hostName = (await import("node:os")).hostname();
+
+        const makeSimExec = () => (_cmd, args) => {
+          const sIdx = args.indexOf("--session");
+          const sName = args[sIdx + 1];
+          const pIdx = args.indexOf("--profile");
+          const prof = pIdx >= 0 ? args[pIdx + 1] : undefined;
+          const isClose = args.at(-1) === "close";
+
+          if (isClose) {
+            const d = daemons.get(sName);
+            if (d) {
+              if (d.profilePath && lockedProfiles.get(d.profilePath) === sName) {
+                lockedProfiles.delete(d.profilePath);
+                rmSync(join(d.profilePath, "SingletonLock"), { force: true });
+              }
+              daemons.delete(sName);
+            }
+            return Promise.resolve({ code: 0, stdout: "closed", stderr: "" });
+          }
+
+          if (!daemons.has(sName)) {
+            if (prof && lockedProfiles.has(prof)) {
+              // Simulate agent-browser leaving an empty daemon behind when Chrome exits with code 21!
+              daemons.set(sName, { profilePath: prof, hasBrowser: false });
+              return Promise.resolve({
+                code: 1,
+                stdout: "",
+                stderr: `✗ Auto-launch failed: Chrome exited early (exit code: 21)\nFailed to create ${prof}/SingletonLock: File exists (17)`,
+              });
+            }
+            daemons.set(sName, { profilePath: prof, hasBrowser: true });
+            if (prof) {
+              lockedProfiles.set(prof, sName);
+              mkdirSync(prof, { recursive: true });
+              const lockFile = join(prof, "SingletonLock");
+              rmSync(lockFile, { force: true });
+              if (!hideDiskLock) symlinkSync(`${hostName}-${process.pid}`, lockFile);
+            }
+          }
+          return Promise.resolve({ code: 0, stdout: "✓ Page\n  http://127.0.0.1:15173", stderr: "" });
+        };
+
+        const pis = [createFakePi(makeSimExec()), createFakePi(makeSimExec())];
+        mod.default(pis[0]);
+        mod.default(pis[1]);
+
+        for (const step of steps) {
+          const pi = pis[step.inst];
+          const pfx = step.alias ? `--session ${step.alias} ` : "";
+          hideDiskLock = step.hideDiskLockForRace;
+
+          if (step.op === "settled") {
+            await pi.events.get("agent_settled")({}, {});
+            continue;
+          }
+          if (step.op === "close") {
+            const res = await pi.tool.execute("c", { command: `${pfx}close` });
+            assert.equal(res.isError, undefined);
+            continue;
+          }
+          const notes = [];
+          const ctx = { hasUI: true, ui: { notify: (m) => notes.push(m) } };
+          const cmd = step.op === "open" ? `${pfx}open http://127.0.0.1:15173` : `${pfx}snapshot -i`;
+          const res = await pi.tool.execute("r", { command: cmd }, undefined, undefined, ctx);
+          assert.equal(res.isError, undefined);
+          if (useNativeEnv) {
+            assert.equal(res.content[0].text.includes(nativeSecret), false);
+            for (const n of notes) assert.equal(n.includes(nativeSecret), false);
+          }
+          // Invariant: Zero empty (browserless) daemons left behind after any command completes!
+          for (const [, d] of daemons) assert.equal(d.hasBrowser, true);
+        }
+
+        await pis[0].events.get("session_shutdown")({}, {});
+        await pis[1].events.get("session_shutdown")({}, {});
+        assert.equal(daemons.size, 0);
+        assert.equal(lockedProfiles.size, 0);
+      }, useNativeEnv ? { AGENT_BROWSER_PROFILE: nativeSecret } : {});
+    } finally {
+      rmSync(root, { recursive: true, force: true });
     }
   });
 });

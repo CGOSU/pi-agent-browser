@@ -67,7 +67,7 @@ browser close
 
 需要等用户操作或跨轮保留页面时，先执行 `browser keep`。该会话在 Pi 退出时也会保留，仍受 CLI 空闲超时限制。用完后执行 `browser close`。如果已退出 Pi，在终端运行 `agent-browser --session <keep 返回的实际名称> close`。使用命名空间时也要传入相同的 `--namespace`。
 
-多个任务可以分别使用 `browser --session preview open <url>`、`browser --session preview snapshot -i` 和 `browser --session preview close`。`preview` 仅在当前扩展实例中有效，底层使用独立的随机会话名。并行打开多个浏览器时，请分别使用不同的 Profile，或先停用持久化。
+多个任务可以分别使用 `browser --session preview open <url>`、`browser --session preview snapshot -i` 和 `browser --session preview close`。`preview` 仅在当前扩展实例中有效，底层使用独立的随机会话名。当目标持久化 Profile 已被其他活跃浏览器会话锁定时，新建会话会自动回退为独立的临时配置并在结果中提示，不会影响原有持久化配置；若多个并行会话都需要各自持久化登录态，请分别切换不同的命名 Profile。
 
 未指定别名且设置了 `AGENT_BROWSER_SESSION` 时，扩展会使用该外部会话，关闭操作由调用者在终端执行。扩展禁止 `close --all`，也不会清理直接从终端启动的其他会话。
 

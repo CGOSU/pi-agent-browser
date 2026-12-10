@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { register } from "node:module";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { hostname, tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import {
@@ -462,5 +462,142 @@ test("cleans up an interrupted command and retries failed closes during shutdown
     pi.execResult = { code: 0, stdout: "ok", stderr: "" };
     await pi.events.get("session_shutdown")({}, {});
     assert.deepEqual(pi.calls.slice(1).map(call => call.args), [close, close, close]);
+  });
+});
+
+test("falls back to an isolated temporary profile when the persistent profile is already locked", async (t) => {
+  await withBrowserSessions(t, async (pi, extension) => {
+    const { profileRoot } = getPersistencePaths();
+    const financePath = join(profileRoot, "finance-order-lookup");
+    await runBrowserTool(pi, "persist on finance-order-lookup");
+
+    const notes = [];
+    const ctx = { hasUI: true, ui: { notify: (message, level) => notes.push({ message, level }) } };
+
+    // First session claims the persistent profile
+    const first = await pi.tool.execute("c1", { command: "open http://127.0.0.1:15173/finance" }, undefined, undefined, ctx);
+    assert.equal(first.isError, undefined);
+    assert.equal(first.details.profileFallback, undefined);
+    const s1 = ownedSessionArgs(pi.calls[0], financePath);
+    assert.deepEqual(pi.calls[0].args, [...s1, "open", "http://127.0.0.1:15173/finance"]);
+    assert.equal(notes.length, 0);
+
+    // Concurrent --session alias automatically falls back instead of crashing on SingletonLock
+    const second = await pi.tool.execute("c2", { command: "--session order-action-audit-trace open http://127.0.0.1:15173" }, undefined, undefined, ctx);
+    assert.equal(second.isError, undefined);
+    assert.equal(second.details.profileFallback, true);
+    assert.match(second.content[0].text, /finance-order-lookup.*temporary isolated profile/);
+    assert.equal(notes.length, 1);
+    assert.equal(notes[0].level, "warning");
+    const s2 = ownedSessionArgs(pi.calls[1]);
+    assert.equal(pi.calls[1].args.includes("--profile"), false);
+    assert.deepEqual(pi.calls[1].args, [...s2, "open", "http://127.0.0.1:15173"]);
+
+    // Subsequent commands on the fallback session stay ephemeral without repeating warnings, and still forbid --profile overrides
+    const snap = await pi.tool.execute("c3", { command: "--session order-action-audit-trace snapshot -i" }, undefined, undefined, ctx);
+    assert.equal(snap.isError, undefined);
+    assert.equal(snap.details.profileFallback, undefined);
+    assert.doesNotMatch(snap.content[0].text, /temporary isolated profile/);
+    assert.equal(notes.length, 1);
+    assert.deepEqual(pi.calls[2].args, [...s2, "snapshot", "-i"]);
+
+    const override = await runBrowserTool(pi, "--session order-action-audit-trace --profile custom snapshot -i");
+    assert.equal(override.isError, true);
+    assert.equal(override.details.error, "profile-override");
+
+    // OS-level SingletonLock from another live process also triggers safe fallback without leaking AGENT_BROWSER_PROFILE path
+    if (process.platform !== "win32") {
+      const nativeDir = mkdtempSync(join(tmpdir(), "pi-native-locked-"));
+      t.after(() => rmSync(nativeDir, { recursive: true, force: true }));
+      symlinkSync(`${hostname()}-${process.pid}`, join(nativeDir, "SingletonLock"));
+      await withBrowserEnvironment(nativeDir, async () => {
+        const otherPi = createFakePi();
+        extension(otherPi);
+        const otherNotes = [];
+        const res = await otherPi.tool.execute(
+          "ext-lock",
+          { command: "--session audit open http://127.0.0.1:15173" },
+          undefined,
+          undefined,
+          { hasUI: true, ui: { notify: (m) => otherNotes.push(m) } },
+        );
+        assert.equal(res.isError, undefined);
+        assert.equal(res.details.profileFallback, true);
+        assert.equal(otherPi.calls[0].args.includes("--profile"), false);
+        assert.equal(res.content[0].text.includes(nativeDir), false);
+        assert.equal(otherNotes[0].includes(nativeDir), false);
+      }, { AGENT_BROWSER_PROFILE: nativeDir });
+    }
+
+    // Once the first session closes, a new session can use the persistent profile again
+    await runBrowserTool(pi, "close");
+    await runBrowserTool(pi, "--session next-task open http://127.0.0.1:15173/next");
+    const s3 = ownedSessionArgs(pi.calls[4], financePath);
+    assert.deepEqual(pi.calls[4].args, [...s3, "open", "http://127.0.0.1:15173/next"]);
+  });
+});
+
+test("recovers from TOCTOU SingletonLock launch races and cleans up failed auto-launch daemons", async (t) => {
+  const extension = await loadBrowserExtension();
+  if (!extension) return t.skip("Node runtime cannot load TypeScript extensions directly");
+  const root = mkdtempSync(join(tmpdir(), "pi-agent-browser-race-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+
+  await withBrowserEnvironment(root, async () => {
+    const { profileRoot } = getPersistencePaths();
+    const defaultProfile = join(profileRoot, "default");
+    const calls = [];
+    let mode = "race-once";
+    const pi = {
+      calls,
+      events: new Map(),
+      tool: undefined,
+      registerTool(tool) { this.tool = tool; },
+      on(event, handler) { this.events.set(event, handler); },
+      exec(command, args, options) {
+        calls.push({ command, args, options });
+        if (mode === "race-once" && args.includes("--profile") && args.includes("open")) {
+          mode = "ok";
+          return Promise.resolve({
+            code: 1,
+            stdout: "",
+            stderr: "✗ Auto-launch failed: Chrome exited early (exit code: 21) without writing DevToolsActivePort\nSingletonLock: File exists (17)",
+          });
+        }
+        if (mode === "fatal-launch" && args.includes("open")) {
+          return Promise.resolve({
+            code: 1,
+            stdout: "",
+            stderr: "✗ Auto-launch failed: Chrome binary missing shared library",
+          });
+        }
+        return Promise.resolve({ code: 0, stdout: "opened", stderr: "" });
+      },
+    };
+    extension(pi);
+
+    const raced = await runBrowserTool(pi, "--session race open http://127.0.0.1:15173");
+    assert.equal(raced.isError, undefined);
+    assert.equal(raced.details.profileFallback, true);
+    assert.equal(calls.length, 3);
+    const failedSession = ownedSessionArgs(calls[0], defaultProfile);
+    assert.deepEqual(calls[0].args, [...failedSession, "open", "http://127.0.0.1:15173"]);
+    assert.deepEqual(calls[1].args, [...failedSession, "close"]);
+    const recoveredSession = ownedSessionArgs(calls[2]);
+    assert.notEqual(recoveredSession.at(-1), failedSession.at(-1));
+    assert.equal(calls[2].args.includes("--profile"), false);
+    assert.deepEqual(calls[2].args, [...recoveredSession, "open", "http://127.0.0.1:15173"]);
+
+    await runBrowserTool(pi, "--session race close");
+    assert.deepEqual(calls[3].args, [...recoveredSession, "close"]);
+
+    // Non-lock Auto-launch failure closes the empty daemon immediately and drops the dead session entry
+    mode = "fatal-launch";
+    const fatal = await runBrowserTool(pi, "--session broken open http://127.0.0.1:15173");
+    assert.equal(fatal.isError, true);
+    const brokenSession = ownedSessionArgs(calls[4], defaultProfile);
+    assert.deepEqual(calls[5].args, [...brokenSession, "close"]);
+    await pi.events.get("agent_settled")({}, {});
+    assert.equal(calls.length, 6);
   });
 });

@@ -14,6 +14,14 @@
 
 ## 已知问题
 
+### 2026-12-11 Chrome SingletonLock 为悬空软链接且启动锁冲突会残留空守护进程
+
+- 日期：2026-12-11
+- 现象：已有活跃会话占用持久化 Profile 时，新 `--session` 启动报 `SingletonLock: File exists (17)` / `Chrome exited early (exit code: 21)`，且 `agent-browser session list` 会留下无浏览器的残留 `pi-*` 会话；若用 `fs.existsSync` 检测 `SingletonLock` 会恒为 `false`。
+- 根因：POSIX 下 Chrome 的 `SingletonLock` 是目标形如 `<hostname>-<pid>` 的魔法软链接（目标并非真实文件），`existsSync` 跟随软链接后因 `ENOENT` 返回 `false`；同时 `agent-browser` 先启动会话守护进程再拉起 Chrome，Chrome 因 `exit code: 21` 退出后守护进程不会立即自行退出。
+- 修复：在 `extensions/persistence.js` 用 `readlinkSync` 解析 `<hostname>-<pid>` 并结合 `process.kill(pid, 0)`（Windows 用只读打开 `lockfile` 检测独占句柄）区分存活占用与崩溃残留锁；在 `extensions/index.ts` 对冲突会话自动回退临时配置，并对竞态或 `Auto-launch failed` 立即调用 `close` 回收空守护进程。
+- 验证：见 [会话记录](session-log.md#2026-12-11-profile-锁冲突自动避让与残留守护进程清理)。
+
 ### 2026-12-09 PATH 中的 agent-browser.js 包装脚本带来约 100 ms 固定开销
 
 - 日期：2026-12-09

@@ -1,5 +1,5 @@
 import { randomBytes } from "node:crypto";
-import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { extname, join } from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@mariozechner/pi-coding-agent";
@@ -7,17 +7,25 @@ import { DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, formatSize, truncateHead } from "
 import { getCapabilities, Text } from "@mariozechner/pi-tui";
 import { Type } from "@sinclair/typebox";
 import { agentBrowserInstallHint, resolveAgentBrowser, translateAgentBrowserCommand } from "./agent-browser-cli.js";
-import { disablePersistence, enablePersistence, getPersistenceStatus, resolveBrowserProfile } from "./persistence.js";
+import { disablePersistence, enablePersistence, getPersistenceStatus, isProfileLocked, resolveBrowserProfile } from "./persistence.js";
 
 const TOOL_DESCRIPTION = `Browser automation via agent-browser CLI.
 Workflow: open URL → snapshot -i (@refs like @e1) → interact → re-snapshot after changes. Combine known steps with batch --bail "<c1>" "<c2>".
-Session policy: reuse one session per task and close when done/failed/cancelled; --session <alias> isolates a local session (pass on every action including close). Run keep before yielding to the user or leaving the browser open, and report the CLI session name. Leave AGENT_BROWSER_SESSION open. Unkept owned sessions auto-close on Pi settle/exit; never close other tasks' sessions or use close --all.
+Session policy: reuse one session per task and close when done/failed/cancelled; --session <alias> isolates a local session (pass on every action including close). If the persistent profile is already locked by another browser, new owned sessions automatically fall back to an isolated temporary profile. Run keep before yielding to the user or leaving the browser open, and report the CLI session name. Leave AGENT_BROWSER_SESSION open. Unkept owned sessions auto-close on Pi settle/exit; never close other tasks' sessions or use close --all.
 Viewing policy: use snapshot -i and get text first; screenshot only when visual layout/images are needed. For QR login, return only the QR region with a small white border, never a full-page or viewport image; report if it cannot be isolated/cropped instead of falling back. qr is an uncropped screenshot alias and must not be used for QR login until cropping is supported.
 Commands: open <url>, snapshot -i, click/fill/type/select <@ref>, press <key>, scroll <dir> [px], get text|url|title [@ref], wait <@ref|ms>, screenshot [--full], qr [--full], batch --bail, keep, close. Other agent-browser commands pass through.`;
 
 const CLOSE_CMDS = new Set(["close", "quit", "exit"]);
 const MIME: Record<string, string> = { ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".webp": "image/webp" };
 const ANSI_RE = /\x1b\[[0-9;]*m/g;
+const PROFILE_LOCK_ERR_RE = /SingletonLock|ProcessSingleton|profile appears to be in use|exit code:\s*21\b/i;
+const AUTO_LAUNCH_ERR_RE = /Auto-launch failed:/i;
+const canonPath = (p: string) => { try { return realpathSync(p); } catch { return p; } };
+const newSessionName = () => `pi-${randomBytes(10).toString("hex")}`;
+const lockFallbackMsg = (profileName?: string) =>
+  profileName
+    ? `Persistent profile "${profileName}" is in use by another browser session; using a temporary isolated profile for this session.`
+    : "Configured browser profile is in use by another browser session; using a temporary isolated profile for this session.";
 
 type Session = { name: string; namespace?: string; profilePath?: string; owned: boolean; keep: boolean };
 
@@ -169,24 +177,64 @@ export default function agentBrowserExtension(pi: ExtensionAPI) {
         return reply(msg, { code: "agent-browser-not-found", action }, true);
       }
 
-      try {
-        session ??= { name: external || `pi-${randomBytes(10).toString("hex")}`, namespace, profilePath: resolveBrowserProfile().profilePath, owned: !external, keep: false };
-      } catch (err) {
-        return reply(persistErr(err, "Unable to load browser persistence settings."), { error: "persistence-config", action }, true);
+      const track = !help && !(action === "session" && parts.includes("list"));
+      const isNewSession = !session;
+      let configured: ReturnType<typeof resolveBrowserProfile> | undefined;
+      let fallbackNote: string | undefined;
+
+      if (prefix.some((p) => p === "--profile" || p.startsWith("--profile="))) {
+        try {
+          if (session?.profilePath || (configured ??= resolveBrowserProfile()).profilePath) {
+            return reply("Do not pass --profile while browser persistence is active; use `browser persist on <name>` instead.", { error: "profile-override", action }, true);
+          }
+        } catch (err) {
+          return reply(persistErr(err, "Unable to load browser persistence settings."), { error: "persistence-config", action }, true);
+        }
       }
-      if (session.profilePath && prefix.some((p) => p === "--profile" || p.startsWith("--profile="))) {
-        return reply("Do not pass --profile while browser persistence is active; use `browser persist on <name>` instead.", { error: "profile-override", action }, true);
+      if (!session) {
+        try {
+          configured ??= resolveBrowserProfile();
+        } catch (err) {
+          return reply(persistErr(err, "Unable to load browser persistence settings."), { error: "persistence-config", action }, true);
+        }
+        let profilePath = configured.profilePath;
+        if (track && !external && profilePath) {
+          const target = canonPath(profilePath);
+          const busyInProcess = [...sessions.values()].some((s) => Boolean(s.profilePath && canonPath(s.profilePath) === target));
+          if (busyInProcess || isProfileLocked(profilePath)) {
+            profilePath = undefined;
+            fallbackNote = lockFallbackMsg(configured.profileName);
+          }
+        }
+        session = { name: external || newSessionName(), namespace, profilePath, owned: !external, keep: false };
       }
 
-      if (!help && !(action === "session" && parts.includes("list"))) sessions.set(key, session);
+      if (track) sessions.set(key, session);
       if (closing) session.keep = false;
 
-      const res = await execCli(pi, bin, [...sessArgs(session), ...translateAgentBrowserCommand(parts)], { signal, timeout: 60000 }, session.profilePath);
+      const cliArgs = translateAgentBrowserCommand(parts);
+      let res = await execCli(pi, bin, [...sessArgs(session), ...cliArgs], { signal, timeout: 60000 }, session.profilePath);
+      if ((res.code !== 0 || res.killed) && isNewSession && track && session.owned && !res.killed && !signal?.aborted) {
+        const firstErr = `${res.stderr || ""}\n${res.stdout || ""}`;
+        if (session.profilePath && PROFILE_LOCK_ERR_RE.test(firstErr)) {
+          await execCli(pi, bin, [...sessArgs(session), "close"], { timeout: 5000 }, session.profilePath).catch(() => {});
+          session.name = newSessionName();
+          session.profilePath = undefined;
+          fallbackNote = lockFallbackMsg(configured?.profileName);
+          res = await execCli(pi, bin, [...sessArgs(session), ...cliArgs], { signal, timeout: 60000 }, undefined);
+        }
+        if ((res.code !== 0 || res.killed) && !res.killed && !signal?.aborted && AUTO_LAUNCH_ERR_RE.test(`${res.stderr || ""}\n${res.stdout || ""}`)) {
+          await execCli(pi, bin, [...sessArgs(session), "close"], { timeout: 5000 }, session.profilePath).catch(() => {});
+          sessions.delete(key);
+        }
+      }
       if (res.code !== 0 || res.killed) {
         const err = (res.stderr || res.stdout).trim() || (res.killed ? "Browser command interrupted." : `Command failed with exit code ${res.code}`);
         return reply(err, { exitCode: res.code, command: commandStr }, true);
       }
       if (closing) sessions.delete(key);
+      if (fallbackNote && ctx?.hasUI) ctx.ui.notify(fallbackNote, "warning");
+      const extraDetails = fallbackNote ? { profileFallback: true } : {};
 
       const output = res.stdout.trim();
       if (action === "screenshot" || action === "qr") {
@@ -195,11 +243,13 @@ export default function agentBrowserExtension(pi: ExtensionAPI) {
           try {
             const data = readFileSync(screenshotPath).toString("base64");
             const mimeType = MIME[extname(screenshotPath).toLowerCase()] || "image/png";
-            const text = action === "qr" ? `QR code returned inline. Scan the image.\nSaved: ${screenshotPath}` : `Screenshot saved: ${screenshotPath}`;
-            return { content: [{ type: "text", text }, { type: "image", data, mimeType }], details: { command: commandStr, action, screenshotPath } };
+            let text = action === "qr" ? `QR code returned inline. Scan the image.\nSaved: ${screenshotPath}` : `Screenshot saved: ${screenshotPath}`;
+            if (fallbackNote) text += `\n\n[Note: ${fallbackNote}]`;
+            return { content: [{ type: "text", text }, { type: "image", data, mimeType }], details: { command: commandStr, action, screenshotPath, ...extraDetails } };
           } catch (err: any) {
-            const msg = action === "qr" ? `QR code saved to ${screenshotPath} but could not return it inline: ${err.message}` : `Screenshot saved to ${screenshotPath} but could not read file: ${err.message}`;
-            return reply(msg, { command: commandStr, action, screenshotPath, readError: err.message });
+            let msg = action === "qr" ? `QR code saved to ${screenshotPath} but could not return it inline: ${err.message}` : `Screenshot saved to ${screenshotPath} but could not read file: ${err.message}`;
+            if (fallbackNote) msg += `\n\n[Note: ${fallbackNote}]`;
+            return reply(msg, { command: commandStr, action, screenshotPath, readError: err.message, ...extraDetails });
           }
         }
       }
@@ -211,7 +261,9 @@ export default function agentBrowserExtension(pi: ExtensionAPI) {
         writeFileSync(file, output);
         text += `\n\n[Output truncated: ${t.outputLines} of ${t.totalLines} lines (${formatSize(t.outputBytes)} of ${formatSize(t.totalBytes)}). Full output saved to: ${file}]`;
       }
-      return reply(text || "(no output)", { command: commandStr, action, truncated: t.truncated });
+      let finalText = text || "(no output)";
+      if (fallbackNote) finalText += `\n\n[Note: ${fallbackNote}]`;
+      return reply(finalText, { command: commandStr, action, truncated: t.truncated, ...extraDetails });
     },
   });
 

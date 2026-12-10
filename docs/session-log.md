@@ -8,6 +8,18 @@
 
 ## 会话
 
+### 2026-12-11 Profile 锁冲突自动避让与残留守护进程清理
+
+- 完成：
+  - 在 `extensions/persistence.js` 新增 `isProfileLocked`：POSIX 通过 `readlinkSync` 解析 `SingletonLock`（`<hostname>-<pid>`）并用 `process.kill(pid, 0)` / `SingletonSocket` 区分存活 Chrome 占用与崩溃残留锁；Windows 通过只读打开 `lockfile` 检测 Chrome 独占文件句柄。
+  - 在 `extensions/index.ts` 增加三层锁冲突保护：同进程活跃会话占用检测、跨进程磁盘锁预检、以及启动竞态命中 `SingletonLock` / `ProcessSingleton` / `exit code: 21` 时的自动回收重试；冲突会话自动回退为独立临时配置，仅在首条命令结果与有 UI 会话中提示且不暴露 `AGENT_BROWSER_PROFILE` 路径；首次 `Auto-launch failed` 失败时立即 `close` 清理无浏览器的空守护进程。
+  - 补充 `tests/persistence.test.js`、`tests/agent-browser-cli.test.js` 与 `tests/properties.test.js`（新增跨平台锁判定属性测试与多实例并发锁竞态状态机属性测试），同步更新 `README.md`、`docs/current-state.md`、`docs/decisions.md` 和 `docs/pitfalls.md`。
+- 验证：
+  - `npm test`：42 项全部通过（0 失败、0 跳过）。
+  - `node --check extensions/agent-browser-cli.js && node --check extensions/persistence.js`、`pi -ne -e ./extensions/index.ts --help`、`npm pack --dry-run`、`git diff --check` 均通过。
+  - macOS 本机真实 Chrome for Testing（156.0.8078.73）与 agent-browser（0.40.0）多实例并发验证：实例 1 占用命名 Profile `finance-order-lookup` 打开 `about:blank` 期间，同实例 `--session order-action-audit-trace` 与独立实例 2 `--session order-action-audit-trace` 均自动回退并成功并发启动独立浏览器，`agent_settled` 后 3 个会话全部清理完毕；另实测 `SIGKILL` 崩溃残留 `SingletonLock` 不会被误判为活跃占用，Chrome 可正常接管原持久化 Profile。
+- 遗留：未在 Windows 真机运行 `lockfile` 独占句柄实机测试（已通过注入文件错误码覆盖 `ENOENT`/`ENOTDIR`/`EBUSY`/`EPERM` 分支）。
+
 ### 2026-12-09 重构、原生二进制解包与属性测试
 
 - 完成：

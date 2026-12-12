@@ -11,7 +11,7 @@ import { agentBrowserInstallHint, resolveAgentBrowser } from "./agent-browser-cl
 import { disablePersistence, enablePersistence, getPersistenceStatus, isProfileLocked, resolveBrowserProfile } from "./persistence.js";
 
 const TOOL_DESCRIPTION = `Browser automation via agent-browser CLI.
-Workflow: open URL → snapshot -i (@refs like @e1) → interact → re-snapshot after changes. Combine known steps with batch --bail "<c1>" "<c2>".
+Workflow: open URL → snapshot -i (@refs like @e1) → interact → re-snapshot after changes. Combine known steps with batch --bail "click @e1" "wait #new-receipt --timeout 3000" "get text #new-receipt". Wait for a change, not an existing container. Bound predictable waits only; allow slow operations more time. Verify state before retrying after failure.
 Session policy: reuse one session per task and close when done/failed/cancelled; --session <alias> isolates a local session (pass on every action including close). If the persistent profile is already locked by another browser, new owned sessions automatically fall back to an isolated temporary profile. Run keep before yielding to the user or leaving the browser open, and report the CLI session name. Leave AGENT_BROWSER_SESSION open. Unkept owned sessions auto-close on Pi settle/exit; never close other tasks' sessions or use close --all.
 Viewing policy: use snapshot -i and get text first; screenshot only when visual layout/images are needed. For QR login, return only the QR region with a small white border, never a full-page or viewport image; report if it cannot be isolated/cropped instead of falling back. This tool cannot safely crop QR codes.
 Commands: open <url>, snapshot -i, click/fill/type/select <@ref>, press <key>, scroll <dir> [px], get text|url|title [@ref], wait <@ref|ms>, screenshot [--full], batch --bail, keep, close. Other agent-browser commands pass through.`;
@@ -279,11 +279,16 @@ export default function agentBrowserExtension(pi: ExtensionAPI) {
       const cliParts = structured ? ["--json", ...parts] : parts;
       const run = (s: Session) => execCli(pi, bin, [...sessArgs(s), ...cliParts], { signal, timeout: 60000 }, s);
       let res = await run(session);
-      // Only an unambiguous pre-command launch failure can be retried. Batch stdout
-      // may already include completed side effects, even when the exit code is 1.
+      let rows = batch ? batchRows(res.stdout) : undefined;
+      // CLI 0.45 reports a launch failure inside the first JSON row. Never infer
+      // a safe retry from page output, a partial batch or a later failed step.
       while (isNewSession && track && session.owned && res.code === 1 && !res.killed &&
-             !("truncated" in res && res.truncated) && !signal?.aborted && !res.stdout.trim()) {
-        const diagnostic = res.stderr.replace(ANSI_RE, "").trim();
+             !("truncated" in res && res.truncated) && !signal?.aborted) {
+        let diagnostic = res.stderr.replace(ANSI_RE, "").trim();
+        if (res.stdout.trim()) {
+          if (!structured || diagnostic || rows?.length !== 1 || rows[0].success || rows[0].result !== null) break;
+          diagnostic = rows[0].error;
+        }
         if (!AUTO_LAUNCH_ERR_RE.test(diagnostic)) break;
         sessions.delete(key);
         const detached = Symbol(session.name);
@@ -294,13 +299,14 @@ export default function agentBrowserExtension(pi: ExtensionAPI) {
         sessions.set(key, session);
         fallbackNote = lockFallbackMsg(configured?.profileName);
         res = await run(session);
+        rows = batch ? batchRows(res.stdout) : undefined;
       }
       if (fallbackNote && ctx?.hasUI) ctx.ui.notify(fallbackNote, "warning");
       const extraDetails = fallbackNote ? { profileFallback: true } : {};
       const limited = ("truncated" in res && res.truncated) || res.stderr === "ERR_CHILD_PROCESS_STDIO_MAXBUFFER";
       // Pi reports killed for both its deadline and other interruptions.
       const stop = limited ? "output-limit" : signal?.aborted ? "cancelled" : res.killed ? "interrupted" : undefined;
-      const rows = batch && !stop ? batchRows(res.stdout) : undefined;
+      if (stop) rows = undefined;
       const malformed = structured && !rows && res.stdout.trimStart().startsWith("[");
       const failed = rows?.findIndex(row => !row.success) ?? -1;
       const failedRow = rows?.[failed];

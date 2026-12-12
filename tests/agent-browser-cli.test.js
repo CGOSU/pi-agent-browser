@@ -618,6 +618,10 @@ test("partial batch output and ambiguous failures never trigger a replay or lose
     for (const failure of [
       { stdout: "✓ SingletonLock", stderr: "✗ Command 3: Unknown command" },
       { stdout: "✓ submitted", stderr: launch },
+      { stdout: JSON.stringify([
+        { command: ["open", "about:blank"], success: true, result: {} },
+        { command: ["get", "title"], success: false, result: null, error: launch },
+      ]), stderr: "" },
       { stderr: "✗ Command 2: Auto-launch failed: ProcessSingleton" },
       { stderr: "exit code: 21" },
       { stderr: launch, killed: true },
@@ -643,14 +647,19 @@ test("failed launch cleanup retains the original CLI identity across alias reuse
   const root = mkdtempSync(join(tmpdir(), "pi-browser-cleanup-"));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   await withBrowserEnvironment(root, async () => {
-    for (const mode of ["nonzero", "killed", "throw"]) {
+    for (const mode of ["nonzero", "killed", "throw", "batch"]) {
       const pi = createFakePi();
       extension(pi);
       const warnings = [];
       const ctx = { hasUI: true, ui: { notify: (msg) => warnings.push(msg) } };
-      const command = "--namespace test --session a open about:blank";
+      const command = mode === "batch" ? '--namespace test --session a batch --bail "open about:blank"'
+        : "--namespace test --session a open about:blank";
+      const tail = mode === "batch" ? 4 : 2;
       pi.exec = async (_, args) => {
         pi.calls.push(args);
+        if (pi.calls.length === 1 && mode === "batch") return { code: 1, stderr: "", stdout: JSON.stringify([
+          { command: ["open", "about:blank"], success: false, result: null, error: "Auto-launch failed: Chrome exited early (exit code: 21)" },
+        ]) };
         if (pi.calls.length === 1) return { code: 1, stdout: "", stderr: "✗ Auto-launch failed: " +
           (mode === "throw" ? "missing browser" : "Chrome exited early (exit code: 21)") };
         if (pi.calls.length === 2) {
@@ -666,10 +675,10 @@ test("failed launch cleanup retains the original CLI identity across alias reuse
       } else assert.equal(result.details.profileFallback, true);
       await runBrowserTool(pi, "--namespace test --session a keep");
       await pi.events.get("agent_settled")({}, ctx);
-      assert.deepEqual(pi.calls[3], [...pi.calls[0].slice(0, -2), "close"]);
-      assert.ok(warnings.some((msg) => msg.includes(pi.calls[0].at(-3))));
+      assert.deepEqual(pi.calls[3], [...pi.calls[0].slice(0, -tail), "close"]);
+      assert.ok(warnings.some((msg) => msg.includes(pi.calls[0].at(-tail - 1))));
       await runBrowserTool(pi, "--namespace test --session a close");
-      assert.deepEqual(pi.calls[4], [...pi.calls[2].slice(0, -2), "close"]);
+      assert.deepEqual(pi.calls[4], [...pi.calls[2].slice(0, -tail), "close"]);
       await pi.events.get("session_shutdown")({}, ctx);
       assert.equal(pi.calls.length, 5);
     }

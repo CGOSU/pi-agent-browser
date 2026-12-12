@@ -8,6 +8,13 @@
 
 ## 会话
 
+### 2026-12-12 延迟表单与抢锁回归
+
+- macOS、Pi 1.10.0、agent-browser 0.45.0。按 [README](../README.md#开发验证) 运行 tests/delayed-form.ts：分步 → 批量（调用数 / 总毫秒）：正常 3/136 → 1/122，缺标志 3/2485 → 2/744，慢响应 3/1249 → 1/1258。每组另有一次 open + snapshot 准备，最后共用一次 close，临时 Profile 已删除。六组分别读到对应路径的新 receipt，服务端各一次 POST。缺标志分别在 2480、729 ms 超时，再只读核对。
+- 缺标志差值主要来自显式 700 ms 与本地默认 2400 ms 的差异；慢响应保留默认。批量减少工具往返，成功耗时有波动，不推算历史或线上节省。
+- 首次 profile.ts 预检通过、抢锁断言失败（RPC 退出 0，不代表断言通过），按 PID 与临时目录核实后关闭两个测试持有者。node --test --test-name-pattern='partial batch|failed launch cleanup' tests/agent-browser-cli.test.js 新增 JSON 抢锁回归先失败，修复后两项通过。重跑临时 RPC check、retire、feedback、profile，均输出 PASS，包含命名及原生 Profile 的预检和抢锁。
+- npm test 43 项通过，Pi 扩展加载、npm pack --dry-run（6 文件）、git diff --check 通过。未实测 Windows、Linux。
+
 ### 2026-12-12 批处理反馈
 
 - 原实现新增 batch feedback 用例失败：details.error 保存整段含命令的响应。修复后执行 node --test tests/{agent-browser-cli,properties}.test.js。

@@ -14,6 +14,10 @@
 
 ## 已知问题
 
+### 2026-12-12 JSON 批次改变启动失败的输出位置
+
+CLI 0.45.0 在预检后抢锁时，普通启动错误写 stderr，--json batch --bail 却将 Auto-launch failed 放入 stdout 的第一行结果，导致仅检查空 stdout 的逻辑漏掉隔离。仅对扩展请求结构化输出、stderr 为空、唯一结果失败且 result 为 null 的明确启动诊断进入原恢复流程。不能扫描整个 JSON 查找锁关键字。验证见 [延迟表单与抢锁回归](session-log.md#2026-12-12-延迟表单与抢锁回归)。
+
 ### 2026-12-12 省略 --profile 不等于隔离
 
 Pi 1.10.0 的 pi.exec 继承宿主环境且没有 env 选项，CLI 0.45.0 仍会使用 AGENT_BROWSER_PROFILE，导致回退再次撞锁并在 Chrome 错误中暴露路径。只对隔离会话的子进程移除此变量（含后续操作和关闭）：POSIX 使用 /usr/bin/env -u，Windows 使用 Node execFile 环境副本。验证见 [会话记录](session-log.md)。

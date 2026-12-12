@@ -25,7 +25,15 @@ agent-browser install
 
 ## 使用
 
-连续步骤可用 `browser batch --bail "get title" "wait #ready" "snapshot -i"`。扩展从 CLI 结构化结果提取页面内容和失败位置（从 1 开始），不重复返回子命令。若进度未知或执行中断，先核对页面状态，不要直接重提整批。
+已知后续动作和结果条件时，把操作、等待、读取放在同一次调用中。例如，提交前不存在 `#new-receipt`，且预计 3 秒内生成：
+
+```text
+browser batch --bail "click @e1" "wait #new-receipt --timeout 3000" "get text #new-receipt"
+```
+
+不要等待已存在的容器，否则可能读到旧内容。若需先观察页面才能决定下一步，就拆开调用。以上选择器等待在 agent-browser 0.45.0 实测支持毫秒级超时；慢操作可延长或省略该参数。扩展不改写等待时间。等待超时不代表提交失败：先单独查看回执或订单状态，不要再次点击提交。
+
+扩展从 CLI 结构化结果提取页面内容和失败位置（从 1 开始），不重复返回子命令。若进度未知或执行中断，先核对页面状态，不要直接重提整批。
 
 扩展的调用标题只显示动作，结果元数据不保存命令。Pi 自身的调用历史、页面内容和截图仍可能包含敏感信息。
 
@@ -121,13 +129,13 @@ npm test
 pi -e ./extensions/index.ts --help
 ```
 
-真实浏览器集成验证示例：
+本地真实浏览器验证（需已安装 Pi、agent-browser 和 Chrome，在仓库根目录单独启动，不加载到日常会话）：
 
 ```bash
-agent-browser open https://example.com
-agent-browser snapshot -i
-agent-browser close
+pi --no-extensions --no-skills --no-session --mode rpc -e ./tests/delayed-form.ts </dev/null
 ```
+
+脚本在临时 Profile 中打开本地表单、获取交互快照，对比分步与批量提交，检查正常、缺少标志和慢响应三种回执，最后关闭浏览器。输出的调用数和耗时不含每组的页面准备及最终清理。
 
 ## 许可证
 

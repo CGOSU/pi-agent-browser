@@ -26,6 +26,6 @@
 
 ## 未完成事项
 
-- `browser qr` 尚未实现二维码定位和单独裁剪；在此能力可用前，扫码登录不得把整页截图作为二维码图返回，具体约束见 `docs/decisions.md`。
+- `browser qr` 已退役，尚无二维码定位和单独裁剪能力；在此能力可用前，扫码登录不得把整页截图作为二维码图返回，具体约束见 `docs/decisions.md`。
 - 尚未发布新的 npm 版本；用户通过 Git 或本地路径安装时可直接使用当前实现。
 - Obscura、PinchTab 相关历史诊断保留在 `docs/decisions.md`、`docs/pitfalls.md` 和 `docs/session-log.md`，不再参与当前运行时。

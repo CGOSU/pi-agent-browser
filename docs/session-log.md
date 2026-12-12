@@ -8,6 +8,12 @@
 
 ## 会话
 
+### 2026-12-12 独立读取与增量快照对照
+
+- macOS、agent-browser 0.45.0，`TEST_CHROME="<本地 Chrome for Testing 可执行文件>" pi --no-extensions --no-skills --no-session --mode rpc -e ./tests/url-read.ts </dev/null`。本地同一 Markdown 两次对照，独立读取 132/113 ms、Chrome 启动 0 次；冷 `open` 加 `read` 4062/2827 ms。仅计工具执行，不含模型，不能外推到公网或热会话。
+- 同一会话多步仅启动一次 Chrome。61 个控件首次、无变化、Save → Saved、强制完整、局部快照分别为 1746、22、305、1747、26 字节。首次另设 `TEST_SCREENSHOT` 到新文件，查看 PNG 确认渲染文本及 Saved。另开并发会话验证合成登录隔离，调用注册的 `agent_settled` 处理器后无残留。未验证 Windows 真机、实际 Dock 动画或模型选择频率。
+- 同一 Pi 命令换用 `tests/delayed-form.ts`，正常、缺失、慢反馈的拆分和批量路径均只提交一次。`node --test --test-reporter=dot tests/agent-browser-cli.test.js tests/properties.test.js tests/persistence.test.js` 46 项通过；`git diff --check` 通过。
+
 ### 2026-12-12 macOS Dock 轻微伸缩调查
 
 - macOS arm64、Pi 1.10.0、agent-browser 0.45.0，Chrome for Testing 与 Headless Shell 均为 156.0.8078.73。临时 `node run.mjs` 通过 13 个独立 Pi RPC 进程调用实际扩展和 CLI，使用本地页面、临时 Profile 和合成登录状态。两者各自的页面交互、截图和关闭重开后状态保留均正常。

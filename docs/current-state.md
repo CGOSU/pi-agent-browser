@@ -7,7 +7,7 @@
 
 ## 当前事实
 
-- 批处理诊断及调用历史边界见 [README](../README.md#使用)。
+- 独立 HTTP 读取、活动页读取、增量快照、批处理诊断及调用历史边界见 [README](../README.md#使用)。
 
 - `extensions/index.ts` 注册 `browser` 工具，并直接安全调用 PATH 中的 `agent-browser` 可执行文件。
 - Windows 下会解析 npm 生成的 `agent-browser.cmd`，直接启动其目标可执行文件，不让用户命令参数经过 `cmd.exe`；当 PATH 指向 `agent-browser.js` 包装脚本且同目录存在可执行的平台原生二进制时，直接解包调用原生二进制以消除每条命令的 Node 启动开销。

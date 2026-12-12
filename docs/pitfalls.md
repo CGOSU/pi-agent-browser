@@ -14,6 +14,10 @@
 
 ## 已知问题
 
+### 2026-12-12 HTTP 读取不启动 Chrome 仍会创建 daemon
+
+agent-browser 0.45.0 读取显式 URL 后仍会留下 CLI 会话文件。不能简单省略会话名或关闭当前页面会话：使用独立随机名称，在 `finally` 定向关闭，失败时仅补试清理。`tests/url-read.ts` 用 Chrome 启动标记和 `session list --json` 分别验证进程启动与会话残留。
+
 ### 2026-12-12 JSON 批次改变启动失败的输出位置
 
 CLI 0.45.0 在预检后抢锁时，普通启动错误写 stderr，--json batch --bail 却将 Auto-launch failed 放入 stdout 的第一行结果，导致仅检查空 stdout 的逻辑漏掉隔离。仅对扩展请求结构化输出、stderr 为空、唯一结果失败且 result 为 null 的明确启动诊断进入原恢复流程。不能扫描整个 JSON 查找锁关键字。验证见 [延迟表单与抢锁回归](session-log.md#2026-12-12-延迟表单与抢锁回归)。

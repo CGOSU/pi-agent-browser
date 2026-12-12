@@ -11,9 +11,11 @@ import { agentBrowserInstallHint, resolveAgentBrowser } from "./agent-browser-cl
 import { disablePersistence, enablePersistence, getPersistenceStatus, isProfileLocked, resolveBrowserProfile } from "./persistence.js";
 
 const TOOL_DESCRIPTION = `Browser automation via agent-browser CLI.
-Workflow: open URL → snapshot -i (@refs like @e1) → interact → re-snapshot after changes. Combine known steps with batch --bail "click @e1" "wait #new-receipt --timeout 3000" "get text #new-receipt". Wait for a change, not an existing container. Bound predictable waits only; allow slow operations more time. Verify state before retrying after failure.
+Public static text: prefer standalone read URL (HTTP, no Chrome or browser login). For JS, login, interaction or visuals use open URL; read without a URL reads the rendered page.
+Controls: snapshot -i (@e1 etc.). For repeated checks on one page use snapshot -i --delta from the start; add --full to reset after navigation or lost context. Scope with snapshot -i -s #actions.
+Combine known steps with batch --bail "click @e1" "wait #new-receipt --timeout 3000" "get text #new-receipt". Wait for a change, not an existing container. Set short timeouts only for predictable waits. Verify state before retrying after failure.
 Session policy: reuse one session per task and close when done/failed/cancelled; --session <alias> isolates a local session (pass on every action including close). If the persistent profile is already locked by another browser, new owned sessions automatically fall back to an isolated temporary profile. Run keep before yielding to the user or leaving the browser open, and report the CLI session name. Leave AGENT_BROWSER_SESSION open. Unkept owned sessions auto-close on Pi settle/exit; never close other tasks' sessions or use close --all.
-Viewing policy: use snapshot -i and get text first; screenshot only when visual layout/images are needed. For QR login, return only the QR region with a small white border, never a full-page or viewport image; report if it cannot be isolated/cropped instead of falling back. This tool cannot safely crop QR codes.
+Viewing policy: prefer get text for status; screenshot only when visual layout/images are needed. For QR login, return only the QR region with a small white border, never a full-page or viewport image; report if it cannot be isolated/cropped instead of falling back. This tool cannot safely crop QR codes.
 Commands: open <url>, snapshot -i, click/fill/type/select <@ref>, press <key>, scroll <dir> [px], get text|url|title [@ref], wait <@ref|ms>, screenshot [--full], batch --bail, keep, close. Other agent-browser commands pass through.`;
 
 const CLOSE_CMDS = new Set(["close", "quit", "exit"]);
@@ -58,7 +60,10 @@ const VALUE_FLAGS = new Set(`--profile --restore-save --restore-check-url --rest
   --screenshot-dir --screenshot-quality --screenshot-format --input-mode --cdp --cdp-headers
   --color-scheme --download-path --max-output --allowed-domains --capture --action-policy
   --confirm-actions --idle-timeout --engine --model --config`.split(/\s+/));
-const ACTIONS = new Set("open snapshot click fill type select press scroll get wait screenshot batch keep close quit exit session persist eval find tab".split(" "));
+const READ_VALUES = new Set(["--filter", "--llms", "--timeout"]);
+const READ_FLAGS = new Set([...READ_VALUES, "--raw", "--require-md", "--outline", "--json", "--headers",
+  "--allowed-domains", "--content-boundaries", "--max-output", "--namespace", "--session", "--profile"]);
+const ACTIONS = new Set("open read snapshot click fill type select press scroll get wait screenshot batch keep close quit exit session persist eval find tab".split(" "));
 const actionLabel = (name: string) => ACTIONS.has(name) ? name : "other";
 
 function diagnostic(text: string, args: string[]) {
@@ -101,6 +106,7 @@ function inspectCommand(parts: string[]) {
       else namespace = value;
       parts.splice(i--, arg === name ? 2 : 1);
     } else if (VALUE_FLAGS.has(arg)) i++;
+    else if (positional[0] === "read" && READ_VALUES.has(arg) && !parts[i + 1]?.startsWith("-")) i++;
   }
   return { action: positional.shift()?.toLowerCase() ?? "", args: positional, flags, alias, namespace };
 }
@@ -239,7 +245,11 @@ export default function agentBrowserExtension(pi: ExtensionAPI) {
         return reply(msg, { code: "agent-browser-not-found", action }, true);
       }
 
-      const track = !help && !(action === "session" && parts.includes("list"));
+      // CLI read accepts a single positional URL (including a bare host). Unknown
+      // options may consume that argument, so leave those on the normal route.
+      const urlRead = action === "read" && parsed.args.length === 1 && !!parsed.args[0].trim() &&
+        [...flags].every(flag => READ_FLAGS.has(flag));
+      const track = !urlRead && !help && !(action === "session" && parts.includes("list"));
       const isNewSession = !session;
       let configured: ReturnType<typeof resolveBrowserProfile> | undefined;
       let fallbackNote: string | undefined;
@@ -253,7 +263,9 @@ export default function agentBrowserExtension(pi: ExtensionAPI) {
           return reply(persistErr(err, "Unable to load browser persistence settings."), { error: "persistence-config", action }, true);
         }
       }
-      if (!session) {
+      if (urlRead) {
+        session = { name: newSessionName(), namespace, isolated: true, owned: true, keep: false };
+      } else if (!session) {
         try {
           configured ??= resolveBrowserProfile();
         } catch (err) {
@@ -277,7 +289,14 @@ export default function agentBrowserExtension(pi: ExtensionAPI) {
       const batch = action === "batch";
       const structured = batch && !help && flags.has("--bail") && !flags.has("--json");
       const cliParts = structured ? ["--json", ...parts] : parts;
-      const run = (s: Session) => execCli(pi, bin, [...sessArgs(s), ...cliParts], { signal, timeout: 60000 }, s);
+      const run = async (s: Session) => {
+        try {
+          return await execCli(pi, bin, [...sessArgs(s), ...cliParts], { signal, timeout: 60000 }, s);
+        } finally {
+          // CLI 0.45 starts a daemon even for HTTP reads. Never close a page session.
+          if (urlRead) await closeOwned(bin, Symbol(s.name), s, ctx);
+        }
+      };
       let res = await run(session);
       let rows = batch ? batchRows(res.stdout) : undefined;
       // CLI 0.45 reports a launch failure inside the first JSON row. Never infer
@@ -382,6 +401,7 @@ export default function agentBrowserExtension(pi: ExtensionAPI) {
     } finally {
       closingSessions.delete(s);
     }
+    if (typeof key === "symbol") sessions.set(key, s);
     const msg = `Unable to close browser session ${s.name}. Check agent-browser session list.`;
     if (ctx?.hasUI) ctx.ui.notify(msg, "warning"); else console.error(msg);
   }

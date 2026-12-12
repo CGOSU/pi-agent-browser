@@ -25,6 +25,10 @@ agent-browser install
 
 ## 使用
 
+只查公开静态正文时，优先单独调用 `browser read https://example.org/docs`。也可加 `--outline --filter Example` 筛选大纲。agent-browser 0.45.0 通过 HTTP 获取内容，可能探测 Markdown 和 `llms.txt`，不启动 Chrome，也不使用当前页登录状态。读取失败不会自动改用 `open`。批处理中的 `read` 不走扩展的独立读取路径。
+
+需要 JavaScript、登录、交互或视觉检查时，用 `browser open <url>`。已有页面直接用 `browser read` 读取渲染后的正文，或用 `browser get text #status` 检查局部反馈。同一开发任务复用会话，完成后再关闭。
+
 已知后续动作和结果条件时，把操作、等待、读取放在同一次调用中。例如，提交前不存在 `#new-receipt`，且预计 3 秒内生成：
 
 ```text
@@ -67,7 +71,7 @@ browser close
 | `keep` | 保留当前会话，显示实际 CLI 会话名 |
 | `close` | 关闭当前任务的浏览器会话 |
 
-页面发生变化后，重新执行 `snapshot -i` 获取最新引用。
+需要反复检查同一页面的控件时，从第一次就用 `browser snapshot -i --delta`。首次返回完整控件列表，后续返回未变化提示或差异。导航后或缺少上次结果时，用 `browser snapshot -i --delta --full` 重建基线。只看局部可用 `browser snapshot -i -s #actions`。`-i` 不包含普通提示文字，不能靠控件未变判断提交结果。
 
 `browser qr` 已退役。当前无法安全裁剪二维码，扫码登录时请说明限制，不要用整页或视口截图替代。
 

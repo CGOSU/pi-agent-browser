@@ -358,6 +358,80 @@ async function withBrowserSessions(t, callback, extra) {
   }
 }
 
+test("URL reads clean up only their own CLI daemon without claiming a profile or alias", async (t) => {
+  await withBrowserSessions(t, async (pi) => {
+    const url = "https://example.test/docs";
+    const alias = "--namespace docs --session preview";
+    for (const command of [`read ${url}`, `read --timeout 3000 --filter topic ${url} --outline`, "read example.test/docs --llms index"]) {
+      const result = await runBrowserTool(pi, `${alias} ${command}`);
+      assert.equal(result.details.action, "read");
+      assert.equal(result.details.profileFallback, undefined);
+      const [read, close] = pi.calls.splice(0);
+      const route = ["--namespace", "docs", ...ownedSessionArgs(read)];
+      assert.deepEqual(read.args, [...route, ...command.split(" ")]);
+      assert.deepEqual(close.args, [...route, "close"]);
+      assert.equal((await runBrowserTool(pi, `${alias} keep`)).isError, true);
+    }
+    await runBrowserTool(pi, `${alias} open about:blank`);
+    const route = pi.calls[0].args.slice(0, -2);
+    assert.ok(route.includes("--profile"));
+    await runBrowserTool(pi, `${alias} read ${url}`);
+    assert.notEqual(pi.calls[1].args.at(-3), route.at(-1));
+    assert.deepEqual(pi.calls[2].args, [...pi.calls[1].args.slice(0, -2), "close"]);
+    for (const command of ["read", `read --filter ${url}`, "read --llms full --timeout 5000", "read --outline", `batch --bail 'read ${url}'`]) {
+      await runBrowserTool(pi, `${alias} ${command}`);
+      assert.deepEqual(pi.calls.at(-1).args.slice(0, route.length), route);
+    }
+    await pi.events.get("agent_settled")({}, {});
+    assert.deepEqual(pi.calls.at(-1).args, [...route, "close"]);
+  });
+});
+
+test("failed URL reads never replay, borrow an external session or inherit native profile", { skip: process.platform === "win32" }, async (t) => {
+  await withBrowserSessions(t, async (pi) => {
+    const command = "read https://example.test";
+    assert.equal((await runBrowserTool(pi, `--profile forbidden ${command}`)).details.error, "profile-override");
+    const exec = pi.exec.bind(pi);
+    pi.exec = (...args) => {
+      pi.execResult = pi.calls.length ? { code: 0, stdout: "", stderr: "" }
+        : { code: 1, stdout: "", stderr: "Auto-launch failed: Chrome exited early (exit code: 21)" };
+      return exec(...args);
+    };
+    const result = await runBrowserTool(pi, command);
+    assert.equal(result.isError, true);
+    assert.equal(result.details.profileFallback, undefined);
+    await pi.events.get("session_shutdown")({}, {});
+    assert.equal(pi.calls.length, 2);
+    for (const call of pi.calls) {
+      assert.equal(call.command, "/usr/bin/env");
+      assert.deepEqual(call.args.slice(0, 2), ["-u", "AGENT_BROWSER_PROFILE"]);
+      assert.ok(!call.args.includes("external") && !call.args.includes("--profile"));
+    }
+    assert.deepEqual(pi.calls[1].args, [...pi.calls[0].args.slice(0, -2), "close"]);
+    assert.equal(process.env.AGENT_BROWSER_PROFILE, "native");
+  }, { AGENT_BROWSER_PROFILE: "native", AGENT_BROWSER_SESSION: "external" });
+});
+
+test("interrupted URL reads retry failed daemon cleanup without exposing a keepable session", async (t) => {
+  await withBrowserSessions(t, async (pi) => {
+    const controller = new AbortController();
+    const warnings = [];
+    const ctx = { hasUI: true, ui: { notify: message => warnings.push(message) } };
+    pi.execResult = { code: 1, killed: true, stdout: "", stderr: "" };
+    const result = await pi.tool.execute("probe", { command: "read https://example.test" }, controller.signal, undefined, ctx);
+    assert.equal(result.details.error, "interrupted");
+    assert.equal(pi.calls[0].options.signal, controller.signal);
+    assert.equal(pi.calls[1].options.signal, undefined);
+    assert.equal(warnings.length, 1);
+    assert.equal((await runBrowserTool(pi, "keep")).isError, true);
+    pi.execResult = { code: 0, stdout: "", stderr: "" };
+    await pi.events.get("agent_settled")({}, ctx);
+    await pi.events.get("session_shutdown")({}, ctx);
+    const close = [...pi.calls[0].args.slice(0, -2), "close"];
+    assert.deepEqual(pi.calls.slice(1).map(call => call.args), [close, close]);
+  });
+});
+
 test("isolates named sessions across Pi instances and closes each with its original profile", async (t) => {
   await withBrowserSessions(t, async (pi, extension) => {
     const { profileRoot } = getPersistencePaths();

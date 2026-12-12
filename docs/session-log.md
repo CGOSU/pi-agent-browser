@@ -8,6 +8,13 @@
 
 ## 会话
 
+### 2026-12-12 macOS Dock 轻微伸缩调查
+
+- macOS arm64、Pi 1.10.0、agent-browser 0.45.0，Chrome for Testing 与 Headless Shell 均为 156.0.8078.73。临时 `node run.mjs` 通过 13 个独立 Pi RPC 进程调用实际扩展和 CLI，使用本地页面、临时 Profile 和合成登录状态。两者各自的页面交互、截图和关闭重开后状态保留均正常。
+- `./dock` 通过 NSWorkspace 多次采到 Chrome 从普通应用转为禁止激活（0→2），可能引起 Dock 伸缩；Shell 仅采到 2→1。无辅助功能权限，窗口尺寸采样无法区分 Dock 可视区域，未直接验证伸缩。
+- Chrome 已持锁时第二实例被隔离；Shell 两个进程同时使用同一 Profile，未见 `SingletonLock`，第二实例读到了合成 Cookie。用 Shell 打开 Chrome 创建的测试 Profile 时能读到 Cookie，但未读到 localStorage。另做同时启动测试，两者均出现 `about:blank`，Chrome 还有一次 CDP detached（退出 1）。这些结果仅限本次环境。
+- 因隔离与状态兼容性验证失败，本机不启用 Shell，Dock 伸缩未解决。自建会话及专用临时目录已清理，未改用户 Profile 或配置。
+
 ### 2026-12-12 延迟表单与抢锁回归
 
 - macOS、Pi 1.10.0、agent-browser 0.45.0。按 [README](../README.md#开发验证) 运行 tests/delayed-form.ts：分步 → 批量（调用数 / 总毫秒）：正常 3/136 → 1/122，缺标志 3/2485 → 2/744，慢响应 3/1249 → 1/1258。每组另有一次 open + snapshot 准备，最后共用一次 close，临时 Profile 已删除。六组分别读到对应路径的新 receipt，服务端各一次 POST。缺标志分别在 2480、729 ms 超时，再只读核对。

@@ -17,7 +17,6 @@ import {
   getPersistencePaths,
   getPersistenceStatus,
   isProfileLocked,
-  readPersistenceConfig,
   resolveBrowserProfile,
   validateProfileName,
 } from "../extensions/persistence.js";
@@ -101,7 +100,6 @@ test("enables and disables a named profile without deleting its data", () => {
       enabled: false,
       source: "none",
     });
-    assert.deepEqual(readPersistenceConfig({ env }), { profile: undefined });
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
@@ -137,7 +135,7 @@ test("reports a corrupted persistence config instead of silently resetting it", 
     writeFileSync(configPath, '{"profile":"../secret"}');
 
     assert.throws(
-      () => readPersistenceConfig({ env }),
+      () => getPersistenceStatus({ env }),
       /Invalid pi-agent-browser persistence config/,
     );
   } finally {

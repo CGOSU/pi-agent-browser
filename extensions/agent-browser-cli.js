@@ -46,15 +46,6 @@ export function resolveAgentBrowser({ env = process.env, platform = process.plat
   return undefined;
 }
 
-export const resolveAgentBrowserPath = (options = {}) => resolveAgentBrowser(options)?.command;
-
-export function translateAgentBrowserCommand(parts) {
-  const idx = parts.findIndex((p) => !p.startsWith("-"));
-  return idx >= 0 && parts[idx].toLowerCase() === "qr"
-    ? [...parts.slice(0, idx), "screenshot", ...parts.slice(idx + 1)]
-    : parts;
-}
-
 export function agentBrowserInstallHint(platform = process.platform) {
   const cmd = "npm install -g agent-browser && agent-browser install";
   return platform === "win32" ? `Install it from PowerShell: ${cmd}` : `Install it with: ${cmd}`;

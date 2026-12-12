@@ -31,7 +31,6 @@ browser open https://www.baidu.com
 browser snapshot -i
 browser click @e1
 browser screenshot
-browser qr
 browser close
 ```
 
@@ -50,7 +49,6 @@ browser close
 | `get text\|url\|title [@ref]` | 获取页面或元素信息 |
 | `wait <@ref\|ms>` | 等待元素或毫秒数 |
 | `screenshot [--full]` | 获取截图并返回给模型 |
-| `qr [--full]` | 截取当前页面并以内嵌图片返回，扫码登录时直接扫描 |
 | `persist on <name>` | 启用指定命名 Profile 的持久化登录状态 |
 | `persist off` | 停用命名 Profile；不删除已有数据 |
 | `persist status` | 查看当前持久化来源，不显示 Profile 路径 |
@@ -59,7 +57,7 @@ browser close
 
 页面发生变化后，重新执行 `snapshot -i` 获取最新引用。
 
-扫码登录时执行 `browser qr`；二维码会以内嵌图片返回，无需到截图文件夹查找。二维码在长页面中时可使用 `browser qr --full`。
+`browser qr` 已退役。当前无法安全裁剪二维码，扫码登录时请说明限制，不要用整页或视口截图替代。
 
 ### 浏览器会话与自动关闭
 

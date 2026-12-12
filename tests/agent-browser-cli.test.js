@@ -7,8 +7,6 @@ import { test } from "node:test";
 import {
   agentBrowserInstallHint,
   resolveAgentBrowser,
-  resolveAgentBrowserPath,
-  translateAgentBrowserCommand,
 } from "../extensions/agent-browser-cli.js";
 import { getPersistencePaths } from "../extensions/persistence.js";
 
@@ -22,7 +20,6 @@ test("resolves an agent-browser executable from PATH", (t) => {
     command: executable,
     args: [],
   });
-  assert.equal(resolveAgentBrowserPath({ env: { PATH: dir } }), executable);
 });
 
 test("resolves the target executable behind the Windows npm shim", (t) => {
@@ -42,9 +39,33 @@ test("resolves the target executable behind the Windows npm shim", (t) => {
   }
 });
 
-test("maps the QR command to an inline screenshot", () => {
-  assert.deepEqual(translateAgentBrowserCommand(["qr", "--full"]), ["screenshot", "--full"]);
-  assert.deepEqual(translateAgentBrowserCommand(["open", "https://example.com"]), ["open", "https://example.com"]);
+test("command guards distinguish option values, actions and literal text", async (t) => {
+  const extension = await loadBrowserExtension();
+  if (!extension) return t.skip("requires TypeScript support");
+  const root = mkdtempSync(join(tmpdir(), "pi-browser-guards-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  await withBrowserEnvironment(root, async () => {
+    const pi = createFakePi();
+    extension(pi);
+    for (const cmd of ["qr", "qr --full", '--user-agent "two words" QR', "-- qr",
+      '--session a batch --bail "open about:blank" "--cdp 9222 qr"']) {
+      const result = await runBrowserTool(pi, cmd);
+      assert.match(result.content[0].text, /cannot safely crop/i, cmd);
+      assert.equal(result.isError, true);
+      assert.equal(result.content.length, 1);
+    }
+    for (const cmd of ["--cdp 9222 close --all", "--session a -- quit --all",
+      '--user-agent agent batch "--user-agent test exit"', "--user-agent x quit"]) {
+      assert.equal((await runBrowserTool(pi, cmd)).isError, true, cmd);
+    }
+    assert.equal(pi.calls.length, 0);
+    for (const cmd of ['--user-agent close fill @e1 "qr"', 'fill @e1 batch close',
+      'batch "fill @e1 qr" "fill @e2 close"', "fill @e1 -- --session close"]) {
+      await runBrowserTool(pi, cmd);
+    }
+    assert.equal(pi.calls.length, 4);
+    assert.deepEqual(pi.calls.at(-1).args.slice(-3), ["--", "--session", "close"]);
+  }, { AGENT_BROWSER_SESSION: "external" });
 });
 
 test("returns a manual installation hint without installing anything", () => {
@@ -55,7 +76,7 @@ test("returns a manual installation hint without installing anything", () => {
 const extensionMocks = {
   "@mariozechner/pi-coding-agent":
     'export const DEFAULT_MAX_BYTES = 1000; export const DEFAULT_MAX_LINES = 100; export const formatSize = () => "size"; export const truncateHead = (content) => ({ content, truncated: false, outputLines: 1, totalLines: 1, outputBytes: content.length, totalBytes: content.length });',
-  "@mariozechner/pi-tui": 'export function getCapabilities() { return globalThis.__piBrowserTestCapabilities ?? { images: null }; } export class Text { constructor(...args) { this.args = args; } }',
+  "@mariozechner/pi-tui": 'export class Text { constructor(...args) { this.args = args; } }',
   "@sinclair/typebox": 'export const Type = { Object: () => ({}), String: () => ({}) };',
 };
 let browserExtensionPromise;
@@ -186,60 +207,33 @@ test("reports missing CLI visibly and permits retry after installation", async (
   }
 });
 
-test("returns the QR image and its saved path", async (t) => {
+test("renders screenshot paths and read failures", async (t) => {
   if (!process.features?.typescript) {
     t.skip("Node runtime cannot load TypeScript extensions directly");
     return;
   }
 
-  const root = mkdtempSync(join(tmpdir(), "pi-agent-browser-qr-"));
+  const root = mkdtempSync(join(tmpdir(), "pi-agent-browser-image-"));
   try {
     await withBrowserEnvironment(root, async () => {
-      const screenshotPath = join(root, "qr.png");
+      const screenshotPath = join(root, "shot.png");
       writeFileSync(screenshotPath, "png");
       const agentBrowserExtension = await loadBrowserExtension();
       const pi = createFakePi();
       pi.execResult = { code: 0, stdout: `Screenshot saved to ${screenshotPath}`, stderr: "" };
       agentBrowserExtension(pi);
 
-      const result = await runBrowserTool(pi, "qr");
-      assert.ok(result.content[0].text.includes(`Saved: ${screenshotPath}`));
+      const render = result => pi.tool.renderResult(result, {}, { fg: (_, text) => text }).args[0];
+      const result = await runBrowserTool(pi, "screenshot");
+      assert.ok(render(result).includes(screenshotPath));
       assert.equal(result.content[1].type, "image");
+      rmSync(screenshotPath);
+      const missing = await runBrowserTool(pi, "screenshot");
+      assert.match(render(missing), /could not read file/);
+      assert.equal(missing.content.length, 1);
     });
   } finally {
     rmSync(root, { recursive: true, force: true });
-  }
-});
-
-test("renders a usable QR fallback when the terminal cannot display images", async (t) => {
-  if (!process.features?.typescript) {
-    t.skip("Node runtime cannot load TypeScript extensions directly");
-    return;
-  }
-
-  const agentBrowserExtension = await loadBrowserExtension();
-  const pi = createFakePi();
-  agentBrowserExtension(pi);
-  globalThis.__piBrowserTestCapabilities = { images: null };
-
-  try {
-    const rendered = pi.tool.renderResult(
-      {
-        content: [
-          { type: "text", text: "QR code returned inline. Scan the image." },
-          { type: "image", data: "cG5n", mimeType: "image/png" },
-        ],
-        details: { action: "qr", screenshotPath: "qr.png" }
-      },
-      { expanded: false, isPartial: false },
-      { fg: (_color, text) => text },
-      { showImages: true },
-    );
-
-    assert.match(rendered.args[0], /QR code saved: qr\.png/);
-    assert.match(rendered.args[0], /cannot display inline images/);
-  } finally {
-    delete globalThis.__piBrowserTestCapabilities;
   }
 });
 
@@ -286,7 +280,7 @@ test("routes browser commands and shutdown through one named profile", async (t)
       assert.equal(pi.calls.length, 0);
 
       await runBrowserTool(pi, "open https://example.com");
-      await runBrowserTool(pi, "qr --full");
+      await runBrowserTool(pi, "screenshot --full");
       const session = ownedSessionArgs(pi.calls[0], profilePath);
       assert.deepEqual(pi.calls[0].args, [...session, "open", "https://example.com"]);
       assert.deepEqual(pi.calls[1].args, [...session, "screenshot", "--full"]);

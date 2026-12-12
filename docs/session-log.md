@@ -8,6 +8,12 @@
 
 ## 会话
 
+### 2026-12-12 退役 qr 与内部包装
+
+- 合并命令位置和会话选项识别；删除仅测试使用的路径与配置包装，改测解析器和持久化状态入口。
+- 原实现 node --test --test-name-pattern="command guards" tests/agent-browser-cli.test.js 在 qr 断言失败。修改后 node --test tests/{agent-browser-cli,properties,persistence}.test.js 42 项通过。
+- macOS Pi 1.10.0 RPC 临时扩展 retire.ts + CLI 0.45.0：四种旧调用均无 CLI 执行，本地 HTTP 普通截图返回图片和路径并关闭；检查 Pi Text 68 列实际渲染的拒绝提示和保存路径。
+
 ### 2026-12-12 Profile 回退隔离
 
 - 原实现新增的首条失败提示、模拟环境继承两项回归均失败，真实原生环境回退报 Chrome 21。修复后 node --test tests/{agent-browser-cli,properties,persistence}.test.js 45 项通过，含外部会话保护。

@@ -6,7 +6,6 @@ import { join, posix, win32 } from "node:path";
 import { test } from "node:test";
 import {
   resolveAgentBrowser,
-  translateAgentBrowserCommand,
 } from "../extensions/agent-browser-cli.js";
 import {
   disablePersistence,
@@ -14,7 +13,6 @@ import {
   getPersistencePaths,
   getPersistenceStatus,
   isProfileLocked,
-  readPersistenceConfig,
   resolveBrowserProfile,
   validateProfileName,
 } from "../extensions/persistence.js";
@@ -62,7 +60,7 @@ const extensionMocks = {
   "@mariozechner/pi-coding-agent":
     'export const DEFAULT_MAX_BYTES = 1000; export const DEFAULT_MAX_LINES = 100; export const formatSize = (n) => `${n}B`; export const truncateHead = (content) => ({ content, truncated: false, outputLines: 1, totalLines: 1, outputBytes: content.length, totalBytes: content.length });',
   "@mariozechner/pi-tui":
-    "export function getCapabilities() { return globalThis.__piBrowserPropCaps ?? { images: null }; } export class Text { constructor(...args) { this.args = args; } }",
+    "export class Text { constructor(...args) { this.args = args; } }",
   "@sinclair/typebox": "export const Type = { Object: () => ({}), String: () => ({}) };",
 };
 
@@ -173,9 +171,9 @@ test("property [bug d962b8f]: parseCommand is a bijection on double-quoted token
 });
 
 // ============================================================================
-// 3. Bug d962b8f + CX: Screenshot / QR path extraction (saved to / saved:, ANSI, multiline, flags)
+// 3. Bug d962b8f + CX: Screenshot path extraction (saved to / saved:, ANSI, multiline, flags)
 // ============================================================================
-test("property [bug d962b8f]: screenshot and qr extract inline image across formats, MIME types, ANSI, multiline, and flags", async (t) => {
+test("property [bug d962b8f]: screenshots extract inline image across formats, MIME types, ANSI, multiline, and flags", async (t) => {
   const mod = await loadExtensionModule();
   if (!mod) return t.skip("TypeScript execution unavailable");
   const root = mkdtempSync(join(tmpdir(), "prop-shot-"));
@@ -184,7 +182,7 @@ test("property [bug d962b8f]: screenshot and qr extract inline image across form
   const exts = [[".png", "image/png"], [".jpg", "image/jpeg"], [".jpeg", "image/jpeg"], [".webp", "image/webp"]];
   await withEnv(root, async () => {
     await forAll(60, 1004, (rng, i) => ({
-      cmd: rng.pick(["screenshot", "qr", "--headed screenshot", "--headed qr", "--json screenshot", "QR --full"]),
+      cmd: rng.pick(["screenshot", "--headed screenshot", "--cdp 9222 screenshot", "--json screenshot", "screenshot --full"]),
       extPair: rng.pick(exts),
       label: rng.pick(["Screenshot saved to ", "Saved: ", "SAVED TO   ", "saved: "]),
       ansi: rng.bool(),
@@ -210,10 +208,6 @@ test("property [bug d962b8f]: screenshot and qr extract inline image across form
       assert.equal(res.content[1].data, Buffer.from(payload).toString("base64"));
       assert.ok(res.content[0].text.includes(file));
       assert.equal(res.details.screenshotPath, file);
-      if (cmd.toLowerCase().includes("qr")) {
-        assert.ok(pi.calls[0].args.includes("screenshot"));
-        assert.ok(!pi.calls[0].args.some((a) => a.toLowerCase() === "qr"));
-      }
     });
   });
 });
@@ -369,7 +363,7 @@ test("property [bug 8f711df]: corrupted persistence config throws and leaves con
     JSON.stringify({ [rng.str("abc", 1, 5)]: "work" }),
   ]), (content) => {
     writeFileSync(configPath, content, "utf8");
-    assert.throws(() => readPersistenceConfig({ env }), /Invalid pi-agent-browser persistence config\./);
+    assert.throws(() => getPersistenceStatus({ env }), /Invalid pi-agent-browser persistence config\./);
     assert.throws(() => resolveBrowserProfile({ env }), /Invalid pi-agent-browser persistence config\./);
     assert.equal(readFileSync(configPath, "utf8"), content);
   });
@@ -470,45 +464,6 @@ test("property [bug f888d12]: persistence state machine matches reference model 
   });
 });
 
-// ============================================================================
-// 12. Bug 6996bb3: QR TUI fallback never misleads when images unavailable/disabled
-// ============================================================================
-test("property [bug 6996bb3]: QR renderResult always includes saved path and respects terminal/Pi image settings", async (t) => {
-  const mod = await loadExtensionModule();
-  if (!mod) return t.skip("TypeScript execution unavailable");
-  const pi = createFakePi();
-  mod.default(pi);
-  const theme = { fg: (_c, s) => s };
-
-  try {
-    await forAll(80, 1011, (rng) => ({
-      path: `/tmp/${rng.str("abc012_-", 3, 12)}.png`,
-      cap: rng.pick([null, undefined, "kitty", "iterm2"]),
-      showImages: rng.pick([true, false, undefined]),
-    }), ({ path, cap, showImages }) => {
-      globalThis.__piBrowserPropCaps = { images: cap };
-      const rendered = pi.tool.renderResult(
-        { content: [{ type: "text", text: "ok" }], details: { action: "qr", screenshotPath: path } },
-        { expanded: false, isPartial: false },
-        theme,
-        showImages === undefined ? undefined : { showImages },
-      ).args[0];
-
-      assert.ok(rendered.includes(path));
-      if (showImages === false) {
-        assert.match(rendered, /disabled in Pi settings/);
-        assert.doesNotMatch(rendered, /scan the image below/);
-      } else if (!cap) {
-        assert.match(rendered, /cannot display inline images/);
-        assert.doesNotMatch(rendered, /scan the image below/);
-      } else {
-        assert.match(rendered, /scan the image below/);
-      }
-    });
-  } finally {
-    delete globalThis.__piBrowserPropCaps;
-  }
-});
 
 // ============================================================================
 // 13. Bug a463e7a: Missing CLI notifies UI iff hasUI and recovers immediately on install
@@ -519,7 +474,7 @@ test("property [bug a463e7a]: missing CLI reports visibly and recovers immediate
   const root = mkdtempSync(join(tmpdir(), "prop-missing-"));
   t.after(() => rmSync(root, { recursive: true, force: true }));
 
-  const cmds = ["open https://example.com", "snapshot -i", "get title", "screenshot", "qr", "--session s1 open about:blank"];
+  const cmds = ["open https://example.com", "snapshot -i", "get title", "screenshot", "--session s1 open about:blank"];
   await withEnv(root, async (binPath) => {
     await forAll(30, 1012, (rng) => ({ cmd: rng.pick(cmds), hasUI: rng.bool() }), async ({ cmd, hasUI }) => {
       rmSync(binPath, { force: true });
@@ -726,25 +681,6 @@ test("property [bug 961e720]: stateful session lifecycle model preserves all iso
       }, { AGENT_BROWSER_SESSION: externalEnv });
     } finally {
       rmSync(root, { recursive: true, force: true });
-    }
-  });
-});
-
-// ============================================================================
-// 15. translateAgentBrowserCommand preserves non-QR and handles leading flags
-// ============================================================================
-test("property: translateAgentBrowserCommand only rewrites command-position qr", async () => {
-  await forAll(200, 1014, (rng) => ({
-    flags: Array.from({ length: rng.int(0, 3) }, () => rng.pick(["--headed", "--json", "--debug"])),
-    cmd: rng.pick(["qr", "QR", "Qr", "open", "click", "screenshot", "fill"]),
-    rest: Array.from({ length: rng.int(0, 3) }, () => rng.pick(["--full", "qr", "@e1", "https://example.com"])),
-  }), ({ flags, cmd, rest }) => {
-    const input = [...flags, cmd, ...rest];
-    const out = translateAgentBrowserCommand(input);
-    if (cmd.toLowerCase() === "qr") {
-      assert.deepEqual(out, [...flags, "screenshot", ...rest]);
-    } else {
-      assert.deepEqual(out, input);
     }
   });
 });

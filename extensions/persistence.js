@@ -46,8 +46,6 @@ function loadConfig(configPath) {
   }
 }
 
-export const readPersistenceConfig = (options = {}) => ({ profile: loadConfig(getPersistencePaths(options).configPath).profile });
-
 function writeConfig(o, config) {
   const { configPath } = getPersistencePaths(o);
   mkdirSync(apiFor(o.platform).dirname(configPath), { recursive: true, mode: 0o700 });

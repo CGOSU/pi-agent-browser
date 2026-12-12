@@ -5,16 +5,16 @@ import { tmpdir } from "node:os";
 import { extname, join } from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@mariozechner/pi-coding-agent";
 import { DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, formatSize, truncateHead } from "@mariozechner/pi-coding-agent";
-import { getCapabilities, Text } from "@mariozechner/pi-tui";
+import { Text } from "@mariozechner/pi-tui";
 import { Type } from "@sinclair/typebox";
-import { agentBrowserInstallHint, resolveAgentBrowser, translateAgentBrowserCommand } from "./agent-browser-cli.js";
+import { agentBrowserInstallHint, resolveAgentBrowser } from "./agent-browser-cli.js";
 import { disablePersistence, enablePersistence, getPersistenceStatus, isProfileLocked, resolveBrowserProfile } from "./persistence.js";
 
 const TOOL_DESCRIPTION = `Browser automation via agent-browser CLI.
 Workflow: open URL → snapshot -i (@refs like @e1) → interact → re-snapshot after changes. Combine known steps with batch --bail "<c1>" "<c2>".
 Session policy: reuse one session per task and close when done/failed/cancelled; --session <alias> isolates a local session (pass on every action including close). If the persistent profile is already locked by another browser, new owned sessions automatically fall back to an isolated temporary profile. Run keep before yielding to the user or leaving the browser open, and report the CLI session name. Leave AGENT_BROWSER_SESSION open. Unkept owned sessions auto-close on Pi settle/exit; never close other tasks' sessions or use close --all.
-Viewing policy: use snapshot -i and get text first; screenshot only when visual layout/images are needed. For QR login, return only the QR region with a small white border, never a full-page or viewport image; report if it cannot be isolated/cropped instead of falling back. qr is an uncropped screenshot alias and must not be used for QR login until cropping is supported.
-Commands: open <url>, snapshot -i, click/fill/type/select <@ref>, press <key>, scroll <dir> [px], get text|url|title [@ref], wait <@ref|ms>, screenshot [--full], qr [--full], batch --bail, keep, close. Other agent-browser commands pass through.`;
+Viewing policy: use snapshot -i and get text first; screenshot only when visual layout/images are needed. For QR login, return only the QR region with a small white border, never a full-page or viewport image; report if it cannot be isolated/cropped instead of falling back. This tool cannot safely crop QR codes.
+Commands: open <url>, snapshot -i, click/fill/type/select <@ref>, press <key>, scroll <dir> [px], get text|url|title [@ref], wait <@ref|ms>, screenshot [--full], batch --bail, keep, close. Other agent-browser commands pass through.`;
 
 const CLOSE_CMDS = new Set(["close", "quit", "exit"]);
 const MIME: Record<string, string> = { ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".webp": "image/webp" };
@@ -51,22 +51,46 @@ const reply = (text: string, details: Record<string, unknown> = {}, isError = fa
   ...(isError ? { isError: true } : {}),
 });
 
-function takeOption(parts: string[], option: string): string | undefined {
-  let value: string | undefined;
-  for (let i = 0; i < parts.length && parts[i] !== "--"; i++) {
+// Skip global values when locating the action, without rewriting the CLI arguments.
+const VALUE_FLAGS = new Set(`--profile --restore-save --restore-check-url --restore-check-text --restore-check-fn
+  --session-name --state --headers --executable-path --extension --init-script --enable --args
+  --user-agent --proxy --proxy-bypass --ca-cert --hide-scrollbars -p --provider --device
+  --screenshot-dir --screenshot-quality --screenshot-format --input-mode --cdp --cdp-headers
+  --color-scheme --download-path --max-output --allowed-domains --capture --action-policy
+  --confirm-actions --idle-timeout --engine --model --config`.split(/\s+/));
+const QR_ERROR = "Cannot safely crop a QR code. The qr alias was retired; no screenshot was taken.";
+
+function inspectCommand(parts: string[]) {
+  let alias: string | undefined, namespace: string | undefined;
+  let literal = false;
+  const flags = new Set<string>(), positional: string[] = [];
+  for (let i = 0; i < parts.length; i++) {
     const arg = parts[i];
-    if (arg !== option && !arg.startsWith(option + "=")) continue;
-    if (value !== undefined) throw new Error(`Pass ${option} only once.`);
-    value = arg === option ? parts[i + 1] : arg.slice(option.length + 1);
-    if (!value?.trim() || value.startsWith("-")) throw new Error(`${option} requires a name.`);
-    parts.splice(i--, arg === option ? 2 : 1);
+    if (literal || !arg.startsWith("-") || (positional[0]?.toLowerCase() === "batch" && /\s/.test(arg))) { positional.push(arg); continue; }
+    if (arg === "--") { literal = true; continue; }
+    const name = arg.split("=", 1)[0];
+    flags.add(name);
+    if (name === "--session" || name === "--namespace") {
+      if ((name === "--session" ? alias : namespace) !== undefined) throw new Error(`Pass ${name} only once.`);
+      const value = arg === name ? parts[i + 1] : arg.slice(name.length + 1);
+      if (!value?.trim() || value.startsWith("-")) throw new Error(`${name} requires a name.`);
+      if (name === "--session") alias = value;
+      else namespace = value;
+      parts.splice(i--, arg === name ? 2 : 1);
+    } else if (VALUE_FLAGS.has(arg)) i++;
   }
-  return value;
+  return { action: positional.shift()?.toLowerCase() ?? "", args: positional, flags, alias, namespace };
 }
 
-const optPrefix = (parts: string[]) => { const i = parts.indexOf("--"); return i >= 0 ? parts.slice(0, i) : parts; };
-const subcmd = (parts: string[]) => parts.find((p) => !p.startsWith("-"))?.toLowerCase() ?? "";
-const hasClose = (parts: string[]) => Boolean(parts.length) && (CLOSE_CMDS.has(subcmd(parts)) || (parts[0].startsWith("-") && optPrefix(parts).some((a) => CLOSE_CMDS.has(a.toLowerCase()))));
+function checkBatch(args: string[]) {
+  const pending = [...args];
+  while (pending.length) {
+    const child = inspectCommand(parseCommand(pending.pop()!));
+    if (child.action === "qr") return QR_ERROR;
+    if (CLOSE_CMDS.has(child.action)) return "Run close separately after the batch so Pi can track the session.";
+    if (child.action === "batch") pending.push(...child.args);
+  }
+}
 const sessArgs = (s: Session) => [...(s.namespace ? ["--namespace", s.namespace] : []), "--session", s.name];
 const persistErr = (e: unknown, fallback: string) => (e instanceof Error && /^(?:Profile name must|The |Invalid pi-agent-browser persistence config\.)/.test(e.message) ? e.message : fallback);
 function execCli(pi: ExtensionAPI, bin: { command: string; args: string[] }, args: string[],
@@ -134,17 +158,12 @@ export default function agentBrowserExtension(pi: ExtensionAPI) {
     renderCall: (args: { command: string }, theme: any) =>
       new Text(theme.fg("toolTitle", theme.bold("browser ")) + theme.fg("accent", args.command), 0, 0),
 
-    renderResult(result: any, { expanded, isPartial }: { expanded: boolean; isPartial: boolean }, theme: any, context: any) {
+    renderResult(result: any, { expanded, isPartial }: { expanded: boolean; isPartial: boolean }, theme: any) {
       if (isPartial) return new Text(theme.fg("warning", "Running..."), 0, 0);
       const d = result.details || {}, content = result.content?.[0]?.text || "";
       if (result.isError || d.error) return new Text(theme.fg("error", d.error || content || "Error"), 0, 0);
-      if (d.action === "screenshot" || d.action === "qr") {
-        const p = d.screenshotPath || "unknown";
-        const text = d.action !== "qr" ? `Screenshot saved: ${p}`
-          : context?.showImages === false ? `QR code saved: ${p}\nInline image display is disabled in Pi settings; open the saved PNG file.`
-          : getCapabilities().images ? `QR code returned inline; scan the image below\nSaved: ${p}`
-          : `QR code saved: ${p}\nThis terminal cannot display inline images; open the saved PNG file.`;
-        return new Text(theme.fg("success", text), 0, 0);
+      if (d.action === "screenshot" && d.screenshotPath) {
+        return new Text(theme.fg(d.readError ? "warning" : "success", content), 0, 0);
       }
       if (d.action === "snapshot") {
         const text = theme.fg("success", `${(content.match(/@e\d+/g) || []).length} interactive elements`)
@@ -157,32 +176,29 @@ export default function agentBrowserExtension(pi: ExtensionAPI) {
 
     async execute(_id, params, signal, _onUpdate, ctx) {
       const commandStr = params.command.trim(), parts = parseCommand(commandStr);
-      let alias: string | undefined, namespace: string | undefined;
+      let parsed;
       try {
-        alias = takeOption(parts, "--session");
-        namespace = takeOption(parts, "--namespace") ?? (process.env.AGENT_BROWSER_NAMESPACE?.trim() || undefined);
+        parsed = inspectCommand(parts);
+        const error = parsed.action === "batch" ? checkBatch(parsed.args) : undefined;
+        if (error) return reply(error, {}, true);
       } catch (err) {
         return reply((err as Error).message, {}, true);
       }
       if (!parts.length || !parts[0]) return reply("A browser command is required.", { error: "empty-command" }, true);
+      const { action, flags, alias } = parsed;
+      const namespace = parsed.namespace ?? (process.env.AGENT_BROWSER_NAMESPACE?.trim() || undefined);
+      if (action === "qr") return reply(QR_ERROR, {}, true);
       if (parts[0].toLowerCase() === "persist") return handlePersist(parts);
-
-      const action = subcmd(parts), prefix = optPrefix(parts);
-      if (hasClose(parts) && prefix.some((a) => a === "--all" || a.startsWith("--all="))) {
+      if (CLOSE_CMDS.has(action) && parts.some(a => a === "--all" || a.startsWith("--all="))) {
         return reply("Global close is disabled. Close each task-owned session separately.", {}, true);
       }
-      const batchIdx = parts.findIndex((p) => p.toLowerCase() === "batch");
-      if (batchIdx >= 0 && parts.slice(batchIdx + 1).some((a) => hasClose(parseCommand(a)))) {
-        return reply("Run close separately after the batch so Pi can track the session.", {}, true);
-      }
-
       const external = alias === undefined ? process.env.AGENT_BROWSER_SESSION?.trim() || undefined : undefined;
       const key = JSON.stringify([namespace, alias, external]);
       let session = sessions.get(key);
-      const help = prefix.some((a) => a === "--help" || a === "-h");
+      const help = flags.has("--help") || flags.has("-h");
       const closing = CLOSE_CMDS.has(action) && !help;
 
-      if (external && (closing || (parts[0].startsWith("-") && hasClose(parts)))) {
+      if (external && closing) {
         return reply("AGENT_BROWSER_SESSION is externally managed. Close it outside Pi.", {}, true);
       }
       if (parts[0].toLowerCase() === "keep") {
@@ -204,7 +220,7 @@ export default function agentBrowserExtension(pi: ExtensionAPI) {
       let configured: ReturnType<typeof resolveBrowserProfile> | undefined;
       let fallbackNote: string | undefined;
 
-      if (prefix.some((p) => p === "--profile" || p.startsWith("--profile="))) {
+      if (flags.has("--profile")) {
         try {
           if (session?.profilePath || (configured ??= resolveBrowserProfile()).profilePath) {
             return reply("Do not pass --profile while browser persistence is active; use `browser persist on <name>` instead.", { error: "profile-override", action }, true);
@@ -234,8 +250,7 @@ export default function agentBrowserExtension(pi: ExtensionAPI) {
       if (track) sessions.set(key, session);
       if (closing) session.keep = false;
 
-      const cliArgs = translateAgentBrowserCommand(parts);
-      const run = (s: Session) => execCli(pi, bin, [...sessArgs(s), ...cliArgs], { signal, timeout: 60000 }, s);
+      const run = (s: Session) => execCli(pi, bin, [...sessArgs(s), ...parts], { signal, timeout: 60000 }, s);
       let res = await run(session);
       // Only an unambiguous pre-command launch failure can be retried. Batch stdout
       // may already include completed side effects, even when the exit code is 1.
@@ -263,17 +278,17 @@ export default function agentBrowserExtension(pi: ExtensionAPI) {
       if (closing) sessions.delete(key);
 
       const output = res.stdout.trim();
-      if (action === "screenshot" || action === "qr") {
+      if (action === "screenshot") {
         const screenshotPath = output.replace(ANSI_RE, "").match(/saved(?:\s+to|:)\s+([^\r\n]+)/i)?.[1].trim();
         if (screenshotPath) {
           try {
             const data = readFileSync(screenshotPath).toString("base64");
             const mimeType = MIME[extname(screenshotPath).toLowerCase()] || "image/png";
-            let text = action === "qr" ? `QR code returned inline. Scan the image.\nSaved: ${screenshotPath}` : `Screenshot saved: ${screenshotPath}`;
+            let text = `Screenshot saved: ${screenshotPath}`;
             if (fallbackNote) text += `\n\n[Note: ${fallbackNote}]`;
             return { content: [{ type: "text", text }, { type: "image", data, mimeType }], details: { command: commandStr, action, screenshotPath, ...extraDetails } };
           } catch (err: any) {
-            let msg = action === "qr" ? `QR code saved to ${screenshotPath} but could not return it inline: ${err.message}` : `Screenshot saved to ${screenshotPath} but could not read file: ${err.message}`;
+            let msg = `Screenshot saved to ${screenshotPath} but could not read file: ${err.message}`;
             if (fallbackNote) msg += `\n\n[Note: ${fallbackNote}]`;
             return reply(msg, { command: commandStr, action, screenshotPath, readError: err.message, ...extraDetails });
           }

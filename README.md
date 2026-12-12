@@ -25,6 +25,10 @@ agent-browser install
 
 ## 使用
 
+连续步骤可用 `browser batch --bail "get title" "wait #ready" "snapshot -i"`。扩展从 CLI 结构化结果提取页面内容和失败位置（从 1 开始），不重复返回子命令。若进度未知或执行中断，先核对页面状态，不要直接重提整批。
+
+扩展的调用标题只显示动作，结果元数据不保存命令。Pi 自身的调用历史、页面内容和截图仍可能包含敏感信息。
+
 ```text
 browser persist on work
 browser open https://www.baidu.com

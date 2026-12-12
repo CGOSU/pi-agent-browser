@@ -47,7 +47,7 @@ export function parseCommand(command: string): string[] {
 
 const reply = (text: string, details: Record<string, unknown> = {}, isError = false) => ({
   content: [{ type: "text" as const, text }],
-  details: isError ? { error: text, ...details } : details,
+  details: isError ? { error: "request", ...details } : details,
   ...(isError ? { isError: true } : {}),
 });
 
@@ -58,6 +58,29 @@ const VALUE_FLAGS = new Set(`--profile --restore-save --restore-check-url --rest
   --screenshot-dir --screenshot-quality --screenshot-format --input-mode --cdp --cdp-headers
   --color-scheme --download-path --max-output --allowed-domains --capture --action-policy
   --confirm-actions --idle-timeout --engine --model --config`.split(/\s+/));
+const ACTIONS = new Set("open snapshot click fill type select press scroll get wait screenshot batch keep close quit exit session persist eval find tab".split(" "));
+const actionLabel = (name: string) => ACTIONS.has(name) ? name : "other";
+
+function diagnostic(text: string, args: string[]) {
+  let clean = text.replace(ANSI_RE, "").trim().slice(0, 2048);
+  for (const value of args.sort((a, b) => b.length - a.length)) {
+    if (value) clean = clean.replaceAll(value, "[redacted]");
+  }
+  return clean.replace(/https?:\/\/\S+/gi, "[url]");
+}
+
+// Only an ordered CLI response proves progress. Never count stdout lines or
+// infer successful execution from a parser's "Command N" diagnostic.
+function batchRows(stdout: string) {
+  try {
+    const rows = JSON.parse(stdout);
+    if (Array.isArray(rows) && rows.length && rows.every(row =>
+      Array.isArray(row?.command) && typeof row.success === "boolean" &&
+      (row.success ? "result" in row : typeof row.error === "string"))) return rows;
+  } catch { /* Older CLI or incomplete output. */ }
+  return undefined;
+}
+
 const QR_ERROR = "Cannot safely crop a QR code. The qr alias was retired; no screenshot was taken.";
 
 function inspectCommand(parts: string[]) {
@@ -156,12 +179,12 @@ export default function agentBrowserExtension(pi: ExtensionAPI) {
     executionMode: "sequential",
     parameters: Type.Object({ command: Type.String({ description: "agent-browser command (without 'agent-browser' prefix)" }) }),
     renderCall: (args: { command: string }, theme: any) =>
-      new Text(theme.fg("toolTitle", theme.bold("browser ")) + theme.fg("accent", args.command), 0, 0),
+      new Text(theme.fg("toolTitle", theme.bold("browser ")) + theme.fg("accent", actionLabel(parseCommand(args.command ?? "")[0]?.toLowerCase())), 0, 0),
 
     renderResult(result: any, { expanded, isPartial }: { expanded: boolean; isPartial: boolean }, theme: any) {
       if (isPartial) return new Text(theme.fg("warning", "Running..."), 0, 0);
       const d = result.details || {}, content = result.content?.[0]?.text || "";
-      if (result.isError || d.error) return new Text(theme.fg("error", d.error || content || "Error"), 0, 0);
+      if (result.isError || d.error) return new Text(theme.fg("error", content || "Error"), 0, 0);
       if (d.action === "screenshot" && d.screenshotPath) {
         return new Text(theme.fg(d.readError ? "warning" : "success", content), 0, 0);
       }
@@ -175,7 +198,7 @@ export default function agentBrowserExtension(pi: ExtensionAPI) {
     },
 
     async execute(_id, params, signal, _onUpdate, ctx) {
-      const commandStr = params.command.trim(), parts = parseCommand(commandStr);
+      const parts = parseCommand(params.command.trim());
       let parsed;
       try {
         parsed = inspectCommand(parts);
@@ -185,9 +208,10 @@ export default function agentBrowserExtension(pi: ExtensionAPI) {
         return reply((err as Error).message, {}, true);
       }
       if (!parts.length || !parts[0]) return reply("A browser command is required.", { error: "empty-command" }, true);
-      const { action, flags, alias } = parsed;
+      const { flags, alias } = parsed;
+      const action = actionLabel(parsed.action);
       const namespace = parsed.namespace ?? (process.env.AGENT_BROWSER_NAMESPACE?.trim() || undefined);
-      if (action === "qr") return reply(QR_ERROR, {}, true);
+      if (parsed.action === "qr") return reply(QR_ERROR, {}, true);
       if (parts[0].toLowerCase() === "persist") return handlePersist(parts);
       if (CLOSE_CMDS.has(action) && parts.some(a => a === "--all" || a.startsWith("--all="))) {
         return reply("Global close is disabled. Close each task-owned session separately.", {}, true);
@@ -250,12 +274,15 @@ export default function agentBrowserExtension(pi: ExtensionAPI) {
       if (track) sessions.set(key, session);
       if (closing) session.keep = false;
 
-      const run = (s: Session) => execCli(pi, bin, [...sessArgs(s), ...parts], { signal, timeout: 60000 }, s);
+      const batch = action === "batch";
+      const structured = batch && !help && flags.has("--bail") && !flags.has("--json");
+      const cliParts = structured ? ["--json", ...parts] : parts;
+      const run = (s: Session) => execCli(pi, bin, [...sessArgs(s), ...cliParts], { signal, timeout: 60000 }, s);
       let res = await run(session);
       // Only an unambiguous pre-command launch failure can be retried. Batch stdout
       // may already include completed side effects, even when the exit code is 1.
       while (isNewSession && track && session.owned && res.code === 1 && !res.killed &&
-             !signal?.aborted && !res.stdout.trim()) {
+             !("truncated" in res && res.truncated) && !signal?.aborted && !res.stdout.trim()) {
         const diagnostic = res.stderr.replace(ANSI_RE, "").trim();
         if (!AUTO_LAUNCH_ERR_RE.test(diagnostic)) break;
         sessions.delete(key);
@@ -270,14 +297,41 @@ export default function agentBrowserExtension(pi: ExtensionAPI) {
       }
       if (fallbackNote && ctx?.hasUI) ctx.ui.notify(fallbackNote, "warning");
       const extraDetails = fallbackNote ? { profileFallback: true } : {};
-      if (res.code !== 0 || res.killed) {
-        const err = (res.stderr || res.stdout).trim() || (res.killed ? "Browser command interrupted." : `Command failed with exit code ${res.code}`);
-        const message = fallbackNote ? `${err}\n\n[Note: ${fallbackNote}]` : err;
-        return reply(message, { exitCode: res.code, command: commandStr, ...extraDetails }, true);
+      const limited = ("truncated" in res && res.truncated) || res.stderr === "ERR_CHILD_PROCESS_STDIO_MAXBUFFER";
+      // Pi reports killed for both its deadline and other interruptions.
+      const stop = limited ? "output-limit" : signal?.aborted ? "cancelled" : res.killed ? "interrupted" : undefined;
+      const rows = batch && !stop ? batchRows(res.stdout) : undefined;
+      const malformed = structured && !rows && res.stdout.trimStart().startsWith("[");
+      const failed = rows?.findIndex(row => !row.success) ?? -1;
+      const failedRow = rows?.[failed];
+      const failedRun = !!stop || res.code !== 0 || !!failedRow || malformed;
+      const successful = rows?.filter(row => row.success);
+      const output = !successful ? res.stdout.trim() : !structured
+        ? JSON.stringify(successful.map(({ result, success }) => ({ result, success })))
+        : successful.map(({ result, command }) => {
+          if (!result || typeof result !== "object" || Array.isArray(result)) return JSON.stringify(result);
+          const { lifecycle, ...data } = result;
+          if (command[0] === "open") return data.title || "Opened";
+          return data.snapshot ?? JSON.stringify(data);
+        }).join("\n");
+      if (failedRun) {
+        const operands = batch ? parsed.args.flatMap(cmd => parseCommand(cmd).slice(1)) : parsed.args;
+        const reason = stop || diagnostic(failedRow?.error || res.stderr || (batch ? "" : output), operands)
+          || (malformed ? "Invalid batch response." : "")
+          || `Command failed with exit code ${res.code}`;
+        const error = stop || (/\b(?:timed out|timeout (?:exceeded|after))\b/i.test(reason) ? "timeout" : "cli");
+        const progress = failedRow ? { failedStep: failed + 1, completed: successful?.length } : {};
+        const where = !batch ? "" : failedRow ? `Step ${failed + 1} failed; ${progress.completed} completed. ` : "Batch progress unknown. ";
+        let message = where + reason + "\nSide effects unknown. Check state before retrying.";
+        if (rows && output) {
+          const preview = truncateHead(output);
+          message += "\n" + preview.content + (preview.truncated ? "\n[Partial output truncated]" : "");
+        }
+        if (fallbackNote) message += `\n\n[Note: ${fallbackNote}]`;
+        return reply(message, { action, error, exitCode: res.code, ...progress, ...extraDetails }, true);
       }
       if (closing) sessions.delete(key);
 
-      const output = res.stdout.trim();
       if (action === "screenshot") {
         const screenshotPath = output.replace(ANSI_RE, "").match(/saved(?:\s+to|:)\s+([^\r\n]+)/i)?.[1].trim();
         if (screenshotPath) {
@@ -286,11 +340,11 @@ export default function agentBrowserExtension(pi: ExtensionAPI) {
             const mimeType = MIME[extname(screenshotPath).toLowerCase()] || "image/png";
             let text = `Screenshot saved: ${screenshotPath}`;
             if (fallbackNote) text += `\n\n[Note: ${fallbackNote}]`;
-            return { content: [{ type: "text", text }, { type: "image", data, mimeType }], details: { command: commandStr, action, screenshotPath, ...extraDetails } };
+            return { content: [{ type: "text", text }, { type: "image", data, mimeType }], details: { action, screenshotPath, ...extraDetails } };
           } catch (err: any) {
             let msg = `Screenshot saved to ${screenshotPath} but could not read file: ${err.message}`;
             if (fallbackNote) msg += `\n\n[Note: ${fallbackNote}]`;
-            return reply(msg, { command: commandStr, action, screenshotPath, readError: err.message, ...extraDetails });
+            return reply(msg, { action, screenshotPath, readError: true, ...extraDetails });
           }
         }
       }
@@ -304,7 +358,7 @@ export default function agentBrowserExtension(pi: ExtensionAPI) {
       }
       let finalText = text || "(no output)";
       if (fallbackNote) finalText += `\n\n[Note: ${fallbackNote}]`;
-      return reply(finalText, { command: commandStr, action, truncated: t.truncated, ...extraDetails });
+      return reply(finalText, { action, truncated: t.truncated, ...extraDetails });
     },
   });
 

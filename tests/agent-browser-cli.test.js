@@ -556,6 +556,58 @@ test("a native profile lock never redirects or cleans up an external session", a
   }, { AGENT_BROWSER_PROFILE: root, AGENT_BROWSER_SESSION: "external" });
 });
 
+test("batch feedback trusts structured results only and avoids argument copies", async (t) => {
+  const extension = await loadBrowserExtension();
+  if (!extension) return t.skip("requires TypeScript support");
+  const root = mkdtempSync(join(tmpdir(), "pi-browser-feedback-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  await withBrowserEnvironment(root, async () => {
+    const pi = createFakePi();
+    extension(pi);
+    const command = 'batch --bail "fill @e1 SECRET" "wait #missing"';
+    const stdout = JSON.stringify([
+      { command: ["fill", "@e1", "SECRET"], success: true, result: { text: "page" } },
+      { command: ["wait", "#missing"], success: false, error: "Wait timed out after 900ms" },
+    ]);
+    for (const [extra, error] of [
+      [{}, "timeout"], [{ killed: true }, "interrupted"], [{ truncated: true }, "output-limit"],
+      [{ stdout: "✓ SECRET", stderr: "✗ Command 2: Unknown command: SECRET" }, "cli"],
+      [{ stdout: "bad SECRET", aborted: true }, "cancelled"],
+      [{ stdout: '[{"command":["fill","SECRET"]' }, "cli"],
+    ]) {
+      pi.execResult = { code: 1, stdout, stderr: "", ...extra };
+      const result = await pi.tool.execute("id", { command }, extra.aborted ? AbortSignal.abort() : undefined);
+      assert.equal(result.isError, true);
+      assert.equal(result.details.error, error);
+      assert.equal(result.details.exitCode, 1);
+      assert.doesNotMatch(JSON.stringify(result), /SECRET/);
+      if (error === "timeout") {
+        assert.equal(result.details.failedStep, 2);
+        assert.equal(result.details.completed, 1);
+        assert.match(result.content[0].text, /Wait timed out.*page/s);
+      } else {
+        assert.equal(result.details.completed, undefined);
+        assert.match(result.content[0].text, /unknown/i);
+      }
+    }
+    for (const cmd of ["fill @e1 SECRET", "open https://example.invalid/SECRET"]) {
+      pi.execResult = { code: 1, stdout: "", stderr: "Invalid argument: " + cmd };
+      assert.doesNotMatch(JSON.stringify(await runBrowserTool(pi, cmd)), /SECRET/);
+    }
+    pi.execResult = { code: 0, stdout: "page", stderr: "" };
+    assert.equal((await runBrowserTool(pi, command)).details.command, undefined);
+    const theme = { fg: (_, text) => text, bold: text => text };
+    assert.equal(pi.tool.renderCall({ command }, theme).args[0], "browser batch");
+    pi.execResult.stdout = JSON.stringify([
+      { command: ["open", "https://example.invalid/SECRET"], success: true, result: { title: "Home", url: "https://example.invalid/SECRET" } },
+      { command: ["snapshot"], success: true, result: { snapshot: "Page content" } },
+    ]);
+    const success = await runBrowserTool(pi, 'batch --bail "open https://example.invalid/SECRET" "snapshot"');
+    assert.equal(success.content[0].text, "Home\nPage content");
+    assert.doesNotMatch(JSON.stringify(success), /SECRET/);
+  });
+});
+
 test("partial batch output and ambiguous failures never trigger a replay or lose the session", async (t) => {
   const extension = await loadBrowserExtension();
   if (!extension) return t.skip("requires TypeScript support");
@@ -580,7 +632,7 @@ test("partial batch output and ambiguous failures never trigger a replay or lose
       assert.equal(pi.calls.length, 1);
       pi.execResult = { code: 0, stdout: "ok", stderr: "" };
       await runBrowserTool(pi, "close");
-      assert.deepEqual(pi.calls[1].args, [...pi.calls[0].args.slice(0, -5), "close"]);
+      assert.deepEqual(pi.calls[1].args, [...pi.calls[0].args.slice(0, -6), "close"]);
     }
   });
 });

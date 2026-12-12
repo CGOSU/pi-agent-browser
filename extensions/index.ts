@@ -18,8 +18,8 @@ Commands: open <url>, snapshot -i, click/fill/type/select <@ref>, press <key>, s
 const CLOSE_CMDS = new Set(["close", "quit", "exit"]);
 const MIME: Record<string, string> = { ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".webp": "image/webp" };
 const ANSI_RE = /\x1b\[[0-9;]*m/g;
-const PROFILE_LOCK_ERR_RE = /SingletonLock|ProcessSingleton|profile appears to be in use|exit code:\s*21\b/i;
-const AUTO_LAUNCH_ERR_RE = /Auto-launch failed:/i;
+const AUTO_LAUNCH_ERR_RE = /^(?:✗\s*)?Auto-launch failed:/i;
+const PROFILE_LOCK_ERR_RE = /Chrome exited early \(exit code:\s*21\)|Failed to create .*SingletonLock: File exists|Failed to create a ProcessSingleton|profile appears to be in use/i;
 const canonPath = (p: string) => { try { return realpathSync(p); } catch { return p; } };
 const newSessionName = () => `pi-${randomBytes(10).toString("hex")}`;
 const lockFallbackMsg = (profileName?: string) =>
@@ -72,8 +72,9 @@ const execCli = (pi: ExtensionAPI, bin: { command: string; args: string[] }, arg
   pi.exec(bin.command, [...bin.args, ...(profile ? ["--profile", profile] : []), ...args], opts);
 
 export default function agentBrowserExtension(pi: ExtensionAPI) {
-  const sessions = new Map<string, Session>();
-  const closingKeys = new Set<string>();
+  // Failed launches are detached from the alias but remain addressable for cleanup.
+  const sessions = new Map<string | symbol, Session>();
+  const closingSessions = new Set<Session>();
 
   function handlePersist(parts: string[]) {
     const active = sessions.size > 0, sub = parts[1]?.toLowerCase();
@@ -213,20 +214,23 @@ export default function agentBrowserExtension(pi: ExtensionAPI) {
       if (closing) session.keep = false;
 
       const cliArgs = translateAgentBrowserCommand(parts);
-      let res = await execCli(pi, bin, [...sessArgs(session), ...cliArgs], { signal, timeout: 60000 }, session.profilePath);
-      if ((res.code !== 0 || res.killed) && isNewSession && track && session.owned && !res.killed && !signal?.aborted) {
-        const firstErr = `${res.stderr || ""}\n${res.stdout || ""}`;
-        if (session.profilePath && PROFILE_LOCK_ERR_RE.test(firstErr)) {
-          await execCli(pi, bin, [...sessArgs(session), "close"], { timeout: 5000 }, session.profilePath).catch(() => {});
-          session.name = newSessionName();
-          session.profilePath = undefined;
-          fallbackNote = lockFallbackMsg(configured?.profileName);
-          res = await execCli(pi, bin, [...sessArgs(session), ...cliArgs], { signal, timeout: 60000 }, undefined);
-        }
-        if ((res.code !== 0 || res.killed) && !res.killed && !signal?.aborted && AUTO_LAUNCH_ERR_RE.test(`${res.stderr || ""}\n${res.stdout || ""}`)) {
-          await execCli(pi, bin, [...sessArgs(session), "close"], { timeout: 5000 }, session.profilePath).catch(() => {});
-          sessions.delete(key);
-        }
+      const run = (s: Session) => execCli(pi, bin, [...sessArgs(s), ...cliArgs], { signal, timeout: 60000 }, s.profilePath);
+      let res = await run(session);
+      // Only an unambiguous pre-command launch failure can be retried. Batch stdout
+      // may already include completed side effects, even when the exit code is 1.
+      while (isNewSession && track && session.owned && res.code === 1 && !res.killed &&
+             !signal?.aborted && !res.stdout.trim()) {
+        const diagnostic = res.stderr.replace(ANSI_RE, "").trim();
+        if (!AUTO_LAUNCH_ERR_RE.test(diagnostic)) break;
+        sessions.delete(key);
+        const detached = Symbol(session.name);
+        sessions.set(detached, session);
+        await closeOwned(bin, detached, session, ctx);
+        if (!session.profilePath || signal?.aborted || !PROFILE_LOCK_ERR_RE.test(diagnostic)) break;
+        session = { ...session, name: newSessionName(), profilePath: undefined };
+        sessions.set(key, session);
+        fallbackNote = lockFallbackMsg(configured?.profileName);
+        res = await run(session);
       }
       if (res.code !== 0 || res.killed) {
         const err = (res.stderr || res.stdout).trim() || (res.killed ? "Browser command interrupted." : `Command failed with exit code ${res.code}`);
@@ -267,18 +271,29 @@ export default function agentBrowserExtension(pi: ExtensionAPI) {
     },
   });
 
+  async function closeOwned(bin: ReturnType<typeof resolveAgentBrowser>, key: string | symbol, s: Session, ctx: ExtensionContext) {
+    if (closingSessions.has(s)) return;
+    closingSessions.add(s);
+    try {
+      const res = bin && await execCli(pi, bin, [...sessArgs(s), "close"], { timeout: 5000 }, s.profilePath);
+      if (res && res.code === 0 && !res.killed) {
+        if (sessions.get(key) === s) sessions.delete(key);
+        return;
+      }
+    } catch {
+      // A failed spawn leaves the daemon's state unknown. Retry cleanup later.
+    } finally {
+      closingSessions.delete(s);
+    }
+    const msg = `Unable to close browser session ${s.name}. Check agent-browser session list.`;
+    if (ctx?.hasUI) ctx.ui.notify(msg, "warning"); else console.error(msg);
+  }
+
   async function cleanup(_event: unknown, ctx: ExtensionContext) {
-    const bin = resolveAgentBrowser({ env: process.env, platform: process.platform });
-    const targets = [...sessions].filter(([key, s]) => s.owned && !s.keep && !closingKeys.has(key));
-    await Promise.all(targets.map(async ([key, s]) => {
-      closingKeys.add(key);
-      try {
-        const res = bin && await execCli(pi, bin, [...sessArgs(s), "close"], { timeout: 5000 }, s.profilePath);
-        if (res && res.code === 0 && !res.killed) { sessions.delete(key); return; }
-      } catch {} finally { closingKeys.delete(key); }
-      const msg = `Unable to close browser session ${s.name}. Check agent-browser session list.`;
-      if (ctx?.hasUI) ctx.ui.notify(msg, "warning"); else console.error(msg);
-    }));
+    const targets = [...sessions].filter(([, s]) => s.owned && !s.keep && !closingSessions.has(s));
+    if (!targets.length) return;
+    const bin = resolveAgentBrowser();
+    await Promise.all(targets.map(([key, s]) => closeOwned(bin, key, s, ctx)));
   }
 
   pi.on("agent_settled", cleanup);

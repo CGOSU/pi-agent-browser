@@ -537,6 +537,74 @@ test("falls back to an isolated temporary profile when the persistent profile is
   });
 });
 
+test("partial batch output and ambiguous failures never trigger a replay or lose the session", async (t) => {
+  const extension = await loadBrowserExtension();
+  if (!extension) return t.skip("requires TypeScript support");
+  const root = mkdtempSync(join(tmpdir(), "pi-browser-replay-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  await withBrowserEnvironment(root, async () => {
+    const launch = "✗ Auto-launch failed: Chrome exited early (exit code: 21)";
+    for (const failure of [
+      { stdout: "✓ SingletonLock", stderr: "✗ Command 3: Unknown command" },
+      { stdout: "✓ submitted", stderr: launch },
+      { stderr: "✗ Command 2: Auto-launch failed: ProcessSingleton" },
+      { stderr: "exit code: 21" },
+      { stderr: launch, killed: true },
+      { stderr: launch, aborted: true },
+    ]) {
+      const pi = createFakePi();
+      extension(pi);
+      pi.execResult = { code: 1, stdout: "", ...failure };
+      const signal = failure.aborted ? AbortSignal.abort() : undefined;
+      const result = await pi.tool.execute("id", { command: 'batch --bail "open about:blank" "get title" "invalid"' }, signal);
+      assert.equal(result.isError, true);
+      assert.equal(pi.calls.length, 1);
+      pi.execResult = { code: 0, stdout: "ok", stderr: "" };
+      await runBrowserTool(pi, "close");
+      assert.deepEqual(pi.calls[1].args, [...pi.calls[0].args.slice(0, -5), "close"]);
+    }
+  });
+});
+
+test("failed launch cleanup retains the original CLI identity across alias reuse", async (t) => {
+  const extension = await loadBrowserExtension();
+  if (!extension) return t.skip("requires TypeScript support");
+  const root = mkdtempSync(join(tmpdir(), "pi-browser-cleanup-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  await withBrowserEnvironment(root, async () => {
+    for (const mode of ["nonzero", "killed", "throw"]) {
+      const pi = createFakePi();
+      extension(pi);
+      const warnings = [];
+      const ctx = { hasUI: true, ui: { notify: (msg) => warnings.push(msg) } };
+      const command = "--namespace test --session a open about:blank";
+      pi.exec = async (_, args) => {
+        pi.calls.push(args);
+        if (pi.calls.length === 1) return { code: 1, stdout: "", stderr: "✗ Auto-launch failed: " +
+          (mode === "throw" ? "missing browser" : "Chrome exited early (exit code: 21)") };
+        if (pi.calls.length === 2) {
+          if (mode === "throw") throw new Error("close failed");
+          return mode === "killed" ? { code: 0, killed: true } : { code: 1 };
+        }
+        return { code: 0, stdout: "ok", stderr: "" };
+      };
+      const result = await pi.tool.execute("id", { command }, undefined, undefined, ctx);
+      if (mode === "throw") {
+        assert.equal(result.isError, true);
+        await runBrowserTool(pi, command);
+      } else assert.equal(result.details.profileFallback, true);
+      await runBrowserTool(pi, "--namespace test --session a keep");
+      await pi.events.get("agent_settled")({}, ctx);
+      assert.deepEqual(pi.calls[3], [...pi.calls[0].slice(0, -2), "close"]);
+      assert.ok(warnings.some((msg) => msg.includes(pi.calls[0].at(-3))));
+      await runBrowserTool(pi, "--namespace test --session a close");
+      assert.deepEqual(pi.calls[4], [...pi.calls[2].slice(0, -2), "close"]);
+      await pi.events.get("session_shutdown")({}, ctx);
+      assert.equal(pi.calls.length, 5);
+    }
+  });
+});
+
 test("recovers from TOCTOU SingletonLock launch races and cleans up failed auto-launch daemons", async (t) => {
   const extension = await loadBrowserExtension();
   if (!extension) return t.skip("Node runtime cannot load TypeScript extensions directly");

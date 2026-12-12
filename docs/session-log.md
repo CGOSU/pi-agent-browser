@@ -8,6 +8,11 @@
 
 ## 会话
 
+### 2026-12-12 启动回退与关闭补偿
+
+- `agent-browser 0.45.0` 实测：部分成功的 `batch --bail` 将页面结果写入 stdout，在 stderr 报 `✗ Command 3: ...`；真实 Profile 竞争则 stdout 为空，stderr 以 `✗ Auto-launch failed: Chrome exited early (exit code: 21)` 开头。两者退出码均为 1。
+- `node --test --test-name-pattern='partial batch|failed launch cleanup' tests/agent-browser-cli.test.js` 原实现两项失败；修复后 `node --test tests/agent-browser-cli.test.js tests/properties.test.js` 36 项通过，`git diff --check` 通过。macOS Pi 1.10.0 RPC 临时扩展调用注册工具及真实 pi.exec，隔离本地页面标题含锁关键词，批次末步失败，服务端仅收到一次主页请求，settle 后会话消失。
+
 ### 2026-12-11 Profile 锁冲突自动避让与残留守护进程清理
 
 - 完成：

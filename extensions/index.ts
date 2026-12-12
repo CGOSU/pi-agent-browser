@@ -1,3 +1,4 @@
+import { execFile } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { mkdtempSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -27,7 +28,7 @@ const lockFallbackMsg = (profileName?: string) =>
     ? `Persistent profile "${profileName}" is in use by another browser session; using a temporary isolated profile for this session.`
     : "Configured browser profile is in use by another browser session; using a temporary isolated profile for this session.";
 
-type Session = { name: string; namespace?: string; profilePath?: string; owned: boolean; keep: boolean };
+type Session = { name: string; namespace?: string; profilePath?: string; isolated?: boolean; owned: boolean; keep: boolean };
 
 export function parseCommand(command: string): string[] {
   const args: string[] = [];
@@ -68,8 +69,28 @@ const subcmd = (parts: string[]) => parts.find((p) => !p.startsWith("-"))?.toLow
 const hasClose = (parts: string[]) => Boolean(parts.length) && (CLOSE_CMDS.has(subcmd(parts)) || (parts[0].startsWith("-") && optPrefix(parts).some((a) => CLOSE_CMDS.has(a.toLowerCase()))));
 const sessArgs = (s: Session) => [...(s.namespace ? ["--namespace", s.namespace] : []), "--session", s.name];
 const persistErr = (e: unknown, fallback: string) => (e instanceof Error && /^(?:Profile name must|The |Invalid pi-agent-browser persistence config\.)/.test(e.message) ? e.message : fallback);
-const execCli = (pi: ExtensionAPI, bin: { command: string; args: string[] }, args: string[], opts: any, profile?: string) =>
-  pi.exec(bin.command, [...bin.args, ...(profile ? ["--profile", profile] : []), ...args], opts);
+function execCli(pi: ExtensionAPI, bin: { command: string; args: string[] }, args: string[],
+                 opts: { signal?: AbortSignal; timeout: number }, session: Session) {
+  const profile = session.profilePath;
+  const argv = [...bin.args, ...(profile ? ["--profile", profile] : []), ...args];
+  // Pi 1.10 exec inherits the host environment and has no env option.
+  if (!session.isolated || !process.env.AGENT_BROWSER_PROFILE) return pi.exec(bin.command, argv, opts);
+  if (process.platform !== "win32") {
+    return pi.exec("/usr/bin/env", ["-u", "AGENT_BROWSER_PROFILE", bin.command, ...argv], opts);
+  }
+  // Windows lacks env -u. Filter case-insensitively without changing the Pi host.
+  const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => k.toUpperCase() !== "AGENT_BROWSER_PROFILE"));
+  return new Promise<{ code: number; killed: boolean; stdout: string; stderr: string }>((resolve) => {
+    execFile(bin.command, argv, { ...opts, env, windowsHide: true, maxBuffer: 256 * 1024 * 1024 }, (err, stdout, stderr) => {
+      resolve({
+        code: typeof err?.code === "number" ? err.code : err ? 1 : 0,
+        killed: !!err?.killed || !!opts.signal?.aborted,
+        stdout,
+        stderr: stderr || (typeof err?.code === "string" ? err.code : ""),
+      });
+    });
+  });
+}
 
 export default function agentBrowserExtension(pi: ExtensionAPI) {
   // Failed launches are detached from the alias but remain addressable for cleanup.
@@ -207,14 +228,14 @@ export default function agentBrowserExtension(pi: ExtensionAPI) {
             fallbackNote = lockFallbackMsg(configured.profileName);
           }
         }
-        session = { name: external || newSessionName(), namespace, profilePath, owned: !external, keep: false };
+        session = { name: external || newSessionName(), namespace, profilePath, isolated: !!fallbackNote, owned: !external, keep: false };
       }
 
       if (track) sessions.set(key, session);
       if (closing) session.keep = false;
 
       const cliArgs = translateAgentBrowserCommand(parts);
-      const run = (s: Session) => execCli(pi, bin, [...sessArgs(s), ...cliArgs], { signal, timeout: 60000 }, s.profilePath);
+      const run = (s: Session) => execCli(pi, bin, [...sessArgs(s), ...cliArgs], { signal, timeout: 60000 }, s);
       let res = await run(session);
       // Only an unambiguous pre-command launch failure can be retried. Batch stdout
       // may already include completed side effects, even when the exit code is 1.
@@ -227,18 +248,19 @@ export default function agentBrowserExtension(pi: ExtensionAPI) {
         sessions.set(detached, session);
         await closeOwned(bin, detached, session, ctx);
         if (!session.profilePath || signal?.aborted || !PROFILE_LOCK_ERR_RE.test(diagnostic)) break;
-        session = { ...session, name: newSessionName(), profilePath: undefined };
+        session = { ...session, name: newSessionName(), profilePath: undefined, isolated: true };
         sessions.set(key, session);
         fallbackNote = lockFallbackMsg(configured?.profileName);
         res = await run(session);
       }
-      if (res.code !== 0 || res.killed) {
-        const err = (res.stderr || res.stdout).trim() || (res.killed ? "Browser command interrupted." : `Command failed with exit code ${res.code}`);
-        return reply(err, { exitCode: res.code, command: commandStr }, true);
-      }
-      if (closing) sessions.delete(key);
       if (fallbackNote && ctx?.hasUI) ctx.ui.notify(fallbackNote, "warning");
       const extraDetails = fallbackNote ? { profileFallback: true } : {};
+      if (res.code !== 0 || res.killed) {
+        const err = (res.stderr || res.stdout).trim() || (res.killed ? "Browser command interrupted." : `Command failed with exit code ${res.code}`);
+        const message = fallbackNote ? `${err}\n\n[Note: ${fallbackNote}]` : err;
+        return reply(message, { exitCode: res.code, command: commandStr, ...extraDetails }, true);
+      }
+      if (closing) sessions.delete(key);
 
       const output = res.stdout.trim();
       if (action === "screenshot" || action === "qr") {
@@ -275,7 +297,7 @@ export default function agentBrowserExtension(pi: ExtensionAPI) {
     if (closingSessions.has(s)) return;
     closingSessions.add(s);
     try {
-      const res = bin && await execCli(pi, bin, [...sessArgs(s), "close"], { timeout: 5000 }, s.profilePath);
+      const res = bin && await execCli(pi, bin, [...sessArgs(s), "close"], { timeout: 5000 }, s);
       if (res && res.code === 0 && !res.killed) {
         if (sessions.get(key) === s) sessions.delete(key);
         return;

@@ -14,6 +14,10 @@
 
 ## 已知问题
 
+### 2026-12-12 省略 --profile 不等于隔离
+
+Pi 1.10.0 的 pi.exec 继承宿主环境且没有 env 选项，CLI 0.45.0 仍会使用 AGENT_BROWSER_PROFILE，导致回退再次撞锁并在 Chrome 错误中暴露路径。只对隔离会话的子进程移除此变量（含后续操作和关闭）：POSIX 使用 /usr/bin/env -u，Windows 使用 Node execFile 环境副本。验证见 [会话记录](session-log.md)。
+
 ### 2026-12-11 Chrome SingletonLock 为悬空软链接且启动锁冲突会残留空守护进程
 
 - 日期：2026-12-11

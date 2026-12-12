@@ -526,6 +526,13 @@ test("falls back to an isolated temporary profile when the persistent profile is
         assert.equal(otherPi.calls[0].args.includes("--profile"), false);
         assert.equal(res.content[0].text.includes(nativeDir), false);
         assert.equal(otherNotes[0].includes(nativeDir), false);
+        otherPi.execResult = { code: 1, stdout: "", stderr: "✗ Command 2: failed" };
+        const failed = await runBrowserTool(otherPi, "--session failed batch --bail 'get title' 'bad'");
+        assert.equal(failed.isError, true);
+        assert.equal(failed.details.profileFallback, true);
+        assert.match(failed.content[0].text, /Command 2: failed.*temporary isolated/s);
+        assert(!JSON.stringify(failed).includes(nativeDir));
+        assert.equal(process.env.AGENT_BROWSER_PROFILE, nativeDir);
       }, { AGENT_BROWSER_PROFILE: nativeDir });
     }
 
@@ -535,6 +542,24 @@ test("falls back to an isolated temporary profile when the persistent profile is
     const s3 = ownedSessionArgs(pi.calls[4], financePath);
     assert.deepEqual(pi.calls[4].args, [...s3, "open", "http://127.0.0.1:15173/next"]);
   });
+});
+
+test("a native profile lock never redirects or cleans up an external session", async (t) => {
+  const extension = await loadBrowserExtension();
+  if (!extension) return t.skip("requires TypeScript support");
+  const root = mkdtempSync(join(tmpdir(), "pi-browser-external-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  await withBrowserEnvironment(root, async () => {
+    const pi = createFakePi();
+    extension(pi);
+    pi.execResult = { code: 1, stdout: "", stderr: "✗ Auto-launch failed: Chrome exited early (exit code: 21)" };
+    const result = await runBrowserTool(pi, "snapshot");
+    assert.equal(result.isError, true);
+    assert.equal(result.details.profileFallback, undefined);
+    await pi.events.get("agent_settled")({}, {});
+    await pi.events.get("session_shutdown")({}, {});
+    assert.deepEqual(pi.calls.map(c => c.args), [["--profile", root, "--session", "external", "snapshot"]]);
+  }, { AGENT_BROWSER_PROFILE: root, AGENT_BROWSER_SESSION: "external" });
 });
 
 test("partial batch output and ambiguous failures never trigger a replay or lose the session", async (t) => {

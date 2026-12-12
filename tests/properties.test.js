@@ -831,7 +831,8 @@ test("property: concurrent Pi instances and --session aliases never fail on Sing
           const sIdx = args.indexOf("--session");
           const sName = args[sIdx + 1];
           const pIdx = args.indexOf("--profile");
-          const prof = pIdx >= 0 ? args[pIdx + 1] : undefined;
+          const clearsProfile = _cmd === "/usr/bin/env" && args[0] === "-u" && args[1] === "AGENT_BROWSER_PROFILE";
+          const prof = pIdx >= 0 ? args[pIdx + 1] : clearsProfile ? undefined : process.env.AGENT_BROWSER_PROFILE;
           const isClose = args.at(-1) === "close";
 
           if (isClose) {

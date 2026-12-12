@@ -8,6 +8,11 @@
 
 ## 会话
 
+### 2026-12-12 Profile 回退隔离
+
+- 原实现新增的首条失败提示、模拟环境继承两项回归均失败，真实原生环境回退报 Chrome 21。修复后 node --test tests/{agent-browser-cli,properties,persistence}.test.js 45 项通过，含外部会话保护。
+- macOS Pi 1.10.0 RPC 临时扩展 profile.ts、CLI 0.45.0 与本地 HTTP 页面：命名和原生临时 Profile 均通过同进程预检及预检后另一实例抢锁。批次第二步失败与成功提示均无路径；localStorage 标记互不可见，释放后新会话读回原值，配置及宿主变量不变，settle 后会话列表无测试身份。未实测 Windows、Linux。
+
 ### 2026-12-12 启动回退与关闭补偿
 
 - `agent-browser 0.45.0` 实测：部分成功的 `batch --bail` 将页面结果写入 stdout，在 stderr 报 `✗ Command 3: ...`；真实 Profile 竞争则 stdout 为空，stderr 以 `✗ Auto-launch failed: Chrome exited early (exit code: 21)` 开头。两者退出码均为 1。
